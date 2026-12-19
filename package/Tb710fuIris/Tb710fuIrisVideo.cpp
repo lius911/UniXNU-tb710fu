@@ -35,8 +35,9 @@ int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 int vt_paravirt_attach(void) __attribute__((weak_import));
+int iris_avd_report(char *, size_t) __attribute__((weak_import));
 
-extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
+extern volatile uint32_t iris_media_stats[15] __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_opens __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_messages __attribute__((weak_import));
@@ -853,7 +854,7 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
     if (&vt_paravirt_stage && &vt_host_sessions) {
         const size_t used = static_cast<size_t>(n);
         int m = snprintf(dst + used, size - used,
-            "TB710FU iris33-vtpv: stage=%u opens=%u msgs=%u sent=%u drop=%u ref=%u sessions=%u in=%u out=%u err=%u err_stage=%u err_val=%d media=(open=%u close=%u src=%u fail=%u fail_err=%#x in_q=%u out_q=%u pic=%u ioc_err=%#x) log=\"%s\" fw=\"%s\"\n",
+            "TB710FU iris33-vtpv: stage=%u opens=%u msgs=%u sent=%u drop=%u ref=%u sessions=%u in=%u out=%u err=%u err_stage=%u err_val=%d media=(open=%u close=%u src=%u fail=%u fail_err=%#x in_q=%u out_q=%u pic=%u ioc_err=%#x ioc_errors=%u) log=\"%s\" fw=\"%s\"\n",
             vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent,
             vt_paravirt_dropped, vt_paravirt_refused, vt_host_sessions, vt_host_frames_in,
             vt_host_frames_out, vt_host_errors, vt_host_error_stage, vt_host_error_value,
@@ -866,9 +867,14 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
             &iris_media_stats ? iris_media_stats[10] : 0u,
             &iris_media_stats ? iris_media_stats[11] : 0u,
             &iris_media_stats ? iris_media_stats[13] : 0u,
+            &iris_media_stats ? iris_media_stats[14] : 0u,
             tb710fu_video_last_log,
             v.core.version[0] ? v.core.version : tb710fu_video_text);
         if (m > 0 && static_cast<size_t>(m) < size - used) n += m;
+    }
+    if (iris_avd_report && size - unsigned(n) >= 192) {
+        const int m = iris_avd_report(dst + n, size - unsigned(n));
+        if (m > 0 && unsigned(m) < size - unsigned(n)) n += m;
     }
     return static_cast<unsigned>(n);
 }

@@ -19,7 +19,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
@@ -47,6 +49,7 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
@@ -1495,6 +1498,10 @@ int controlReadMbuf(void *source, void *destination, size_t length)
 
 errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int)
 {
+    if (!information) {
+        if (packet) mbuf_freem(packet);
+        return EINVAL;
+    }
     auto *owner = static_cast<ControlClient *>(information);
     const int status = nw_wifi_control_receive(owner->session, mbuf_pkthdr_len(packet), controlReadMbuf, packet);
     mbuf_freem(packet);
@@ -1503,11 +1510,13 @@ errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet,
 
 void controlReceived(kern_ctl_ref, uint32_t, void *information, int)
 {
+    if (!information) return;
     nw_wifi_control_writable(static_cast<ControlClient *>(information)->session);
 }
 
 errno_t controlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length)
 {
+    if (!information) return EINVAL;
     if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
     if (!length) return EINVAL;
     if (!bytes || *length < sizeof(uint64_t)) {
@@ -1623,6 +1632,39 @@ int controlStart(void)
     return result;
 }
 
+// Odd generations request standby. The generation avoids reusing an
+// acknowledgement if another sleep starts before the worker sees the wake.
+static uint32_t gSleepGeneration;
+static uint32_t gSleepAck;
+
+IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
+{
+    const bool sleep = message == kIOMessageSystemWillSleep;
+    if (!sleep && message != kIOMessageSystemWillPowerOn &&
+        message != kIOMessageSystemHasPoweredOn && message != kIOMessageSystemWillNotSleep)
+        return kIOReturnSuccess;
+
+    uint32_t previous = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+    while ((previous & 1u) != (uint32_t)sleep) {
+        if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            wifiIdleWake();
+            break;
+        }
+    }
+    if (sleep) {
+        const uint32_t request = previous | 1u;
+        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+            if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
+                return kIOReturnSuccess;
+            IOSleep(10);
+        }
+        printf("TB710FU Wifi: standby worker timeout\n");
+    }
+    return kIOReturnSuccess;
+}
+
 int stageAth12k(uint32_t mode)
 {
     /* Wait only until USB CDC finishes claiming its SMMU bank (typically <200 ms) instead of a fixed 6 s stall. */
@@ -1698,10 +1740,25 @@ int stageAth12k(uint32_t mode)
     }
     gAth12kActive = true;
     native_tb710fu_wifi_stats[0] = 3;
+    if (!registerSleepWakeInterest(wifiSleepNotice, nullptr, nullptr))
+        printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
+        const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+        if (request & 1u) {
+            sheng_wifi_system_power(false);
+            printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
+            __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request)
+                wifiIdleWait(100);
+            if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
+                sheng_wifi_system_power(true);
+                printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
+            }
+            continue;
+        }
         const int busy = nw_wifi_step();
         if (!readyLogged && nw_wifi_stats.stage >= 4) {
             readyLogged = true;

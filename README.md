@@ -3,6 +3,9 @@
 Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG Host**, **Iris33 hardware H.264/HEVC decode & encode**, **four-speaker AudioReach playback & dual-mic Siri capture**, **STK6B9X auto-brightness & gravity auto-rotate**, **auto-enabled front & rear camera (Virtual UVC 1.1)**, **native macOS Wi-Fi 7 & Bluetooth**, **Novatek NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
 
 > **Authoritative compact status**: see [`STATUS.md`](STATUS.md).
+>
+> **Agent guide · 构建与刷机** — [TB710FU kernel build and B-slot update skill](docs/skills/tb710fu-build-flash/SKILL.md) (中文)
+>
 > **Branch policy**: `main` is the release branch; active hardware bring-up and latest verified features live on `dev`.
 > **Sponsor this port**: [赞赏码 / reward QR](assets/sponsor/reward-qrcode.png) · [钱花在哪](docs/SPONSOR.md)
 
@@ -34,10 +37,10 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 | **Internal UFS & APFS** | **Hardware Verified** | Boots from internal UFS APFS System volume with persistent writable Data volume (including optional separate Data partition, `autoLoginUser`), Mac App Store / FairPlay (`acm_fastsim=1`, `vmm-hide`), and PlayCover ad-hoc iOS apps (`no-lc=1`) |
 | **CPU EPSS & L3 DVFS** | **Hardware Verified** | `Tb710fuCpuFreq` (`tb710fu-cpufreq=4`) coordinates with GPU thermal telemetry and interactive clock ramp (`d0=2265`, `d1=2956`, `d2=3302`, `d3=2956`, `L3=2035 MHz`) |
 | **60/120/144 Hz Display & DPU** | **Hardware Verified** | Native 3200 × 2000 60/120/144 Hz (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`), 100% zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`, `misses=0`), flash-free same-frame HFP-DFPS + HS DCS refresh switching (including 144 Hz boot), notch-free ADT |
-| **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal` (`stage=9/9`, `faults=0/0/0`, DCVS up to `903 MHz`), AIR vertex float reflection, `fs_kill`/`fs_prefetch` cutout fix, CoreImage MSL & reflected argument binding, Weather depth mip views / vertex address table / FP16 near-subnormal → FP32 promotion (raindrop fix), 16×4-aligned linear `IOSurface` GMEM+HW-VSC routing (4.1–4.7× faster multi-draw Weather/WindowServer passes), private-RT UBWC pool zero skip, and dynamic `CADisplayLink` high-refresh unlock (PlayCover Minecraft PE up to 120 FPS) |
+| **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal` (`stage=9/9`, `faults=0/0/0`, DCVS up to `903 MHz`), hardware OpenGL 4.1 Core via `AppleMetalOpenGLRenderer` (`IOGLBundleName`) & Vulkan-on-Metal (`MoltenVK`), AIR vertex float reflection, `fs_kill`/`fs_prefetch` cutout fix, CoreImage MSL & reflected argument binding, Weather depth mip views / vertex address table / FP16 near-subnormal → FP32 promotion (raindrop fix), 16×4-aligned linear `IOSurface` GMEM+HW-VSC routing (4.1–4.7× faster multi-draw Weather/WindowServer passes), private-RT UBWC pool zero skip, and dynamic `CADisplayLink` high-refresh unlock (PlayCover Minecraft PE up to 120 FPS & Java Minecraft 26.4 NeoForge) |
 | **Video Codec (`Iris33` + `VtParavirt`)** | **Hardware Verified** | SM8650 Iris33 (`vpu33_4v.mbn`, `phase=2 stage=6 err=0 fault=0 vtpv_rc=1`), end-to-end `VTDecompressionSession` & `VTCompressionSession` hardware H.264 / HEVC decode & encode (QuickTime encoder properties, bounded queues, HEVC prefix SEI, bit-exact `vt-direct=0` copy default, cache-flushed VPU/IOSurface buffers) |
 | **USB 3.0 5 Gbps OTG Host (`Tb710fuOtg`)** | **Hardware Verified** | SM8650 QMP USB 3.0 PHY + DWC3 + `AppleUSBXHCI` vtable bridge (`kern.tb710fu_otg_usb3=8` default, `tb710fu-otg-usb3=0` USB 2.0 fallback); both Type-C orientations enumerate at 5 Gbps in **254 ms**, auto-mount external storage at **89.3–90.1 MB/s** (0 link errors), and cleanly return to `COM5` CDC |
-| **Auto-Brightness & Auto-Rotate (`Tb710fuSensors`)** | **Hardware Verified** | FastRPC registry + QRTR SSC (`5:21`) live STK6B9X ALS & gravity/accelerometer (`sensors.pack` at `/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack`), native CoreBrightness ALS toggle, HID accel, and `TB710FUControls` auto-brightness / auto-rotate companion app |
+| **Auto-Brightness & Auto-Rotate (`Tb710fuSensors`)** | **Hardware Verified** | FastRPC registry + QRTR SSC (`5:21`) live STK6B9X ALS & gravity/accelerometer (`sensors.pack` carried in the `vendor_boot` boot addon at `EFI/UniXNU/firmware/Adsp/sensors.pack`, `/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack` fallback), native CoreBrightness ALS toggle, HID accel, and `TB710FUControls` auto-brightness / auto-rotate companion app |
 | **Wi-Fi 7 (WCN7850)** | **Hardware Verified** | `wifi=5` — native `IO80211Controller` (`Apple80211`) + `unixnu-wpa_supplicant` with fast scan-retry; connects via macOS Control Center / System Settings (>1 GB traffic, zero drops) |
 | **Bluetooth (WCN7850)** | **Hardware Verified** | `bt=4` — 3 Mbaud <1 s firmware load, QCA IBS, Apple/Broadcom VSC shim, `/dev/cu.BLTH` + native `BlueTool` / `bluetoothd` online via macOS Control Center / System Settings |
 | **Touchscreen & Virtual Keyboard** | **Hardware Verified** | NT36532 SPI (`tb710fu-touch=3`) with refresh-aligned HID coalescing (`touch_hid` −86%), SPMI Power/Vol keys (`tb710fu-keys=1`), and `TB710FU Keyboard` virtual HID (`type <text>` over `COM5`) |
@@ -49,15 +52,15 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 
 ## Verified Boot-Args & Runtime Assets
 
-- **Boot Arguments**: Pinned in `[payload].kernel_args` in [`board.toml`](board.toml) (kept under the 1024-byte limit). Enable ALS with `tb710fu-als=1` and install `sensors.pack` at `/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack`; camera (`Tb710fuCamera` + Virtual UVC 1.1) is enabled by default after Iris33 settles (pass `tb710fu-cam=0` to disable).
-- **Verified Addon & TrustCache**: Tracked in [`assets/verified/`](assets/verified/README.md) with `SHA256SUMS.txt`.
+- **Boot Arguments**: Pinned in `[payload].kernel_args` in [`board.toml`](board.toml) (kept under the 1024-byte limit). Enable ALS with `tb710fu-als=1`; the `macos-userdata.yml` `boot-shims` job embeds `assets/verified/sensors.pack` into the `vendor_boot` boot addon at `EFI/UniXNU/firmware/Adsp/sensors.pack` (the `/private/var/firmware/qcom/sm8650/xiaoxin/gt/sensors.pack` Data-volume fallback remains supported). Camera (`Tb710fuCamera` + Virtual UVC 1.1) is enabled by default after Iris33 settles (pass `tb710fu-cam=0` to disable).
+- **Verified Addon & TrustCache**: Tracked in [`assets/verified/`](assets/verified/README.md) with `SHA256SUMS.txt`, including the sensor config pack `sensors.pack`.
 
 ## Architecture & Repository Layout
 
 | Path | Responsibility |
 | --- | --- |
 | `board.toml`, `configs/`, `hardware.toml`, `soc/` | Pinned TB710FU board profile, SM8650Q-AB 6-core facts, canonical boot-args, and XNU defconfig |
-| `assets/verified/`, `assets/sponsor/` | Hardware-verified `NGPUADD2` runtime addon, TrustCache, and sponsor QR code |
+| `assets/verified/`, `assets/sponsor/` | Hardware-verified `NGPUADD2` runtime addon, TrustCache, sensor config pack (`sensors.pack`), and sponsor QR code |
 | `docs/` | Consolidated subsystem reference docs (`HARDWARE.md`, `BOOT_ARGS.md`, `MEMORY_MAP_8GB.md`, `GPU_REFERENCE_A750.md`, `VIDEO_IRIS.md`, `WIFI_WCN7850.md`, `BLUETOOTH_WCN7850.md`, `AUDIO_AW88461_ADSP.md`, `INPUT_TOUCH_KEYS.md`, `PLATFORM_BACKLIGHT_RTC.md`, `POWER_BATTERY.md`, `USB_CDC_PORT.md`, `UEFI_PORT.md`, `FLASH_UFS.md`, `SOURCE_STORAGE_ABI.md`, `PROGT_PERIPHERALS.md`, `SPONSOR.md`) |
 | `package/Tb710fuOtg/` | SM8650 DWC3 + QMP USB 3.0 5 Gbps PHY + `AppleUSBXHCI` vtable bridge + UCSI automatic role manager (`libTb710fuOtg.a`) |
 | `package/Tb710fuSensors/`, `package/Tb710fuCamera/` | ADSP SSC FastRPC/QRTR STK6B9X ALS auto-brightness (`tb710fu-als=1`) and camera Virtual UVC 1.1 (`tb710fu-cam=1` default; pass `tb710fu-cam=0` to disable) |
@@ -72,21 +75,35 @@ Every **Hardware Verified** status below reflects actual on-device flash-and-boo
 | `package/Tb710fuUsbCdc/`, `package/Tb710fuSourceStorage/` | DWC3 USB CDC-ACM `COM5` console/shell and internal UFS + APFS root binding |
 | `scripts/`, `patches/`, `.github/workflows/` | Reproducible per-archive XNU build scripts, ABI/host unit tests, scoped XNU/Metal patches, and GitHub Actions macOS 26 cloud workflows |
 
+## Kernel builds and B-slot updates for agents
+
+Start with [the TB710FU skill](docs/skills/tb710fu-build-flash/SKILL.md) for a tablet already booting macOS 27.3 from UFS slot B with RC2 UEFI. First-time installation, repartitioning, Data resets and UEFI replacement are outside its scope.
+
+1. [Build and sign](docs/skills/tb710fu-build-flash/references/build.md) — Match the device commit to its CI run, verify the prelinked fileset, then replace only the kernel in the current device bundle. The offline check compares every other FAT file, including the Data seed.
+2. [Flash and verify](docs/skills/tb710fu-build-flash/references/flash.md) — Start with offline `Check`. With explicit flash authorization, back up the device in EDL, verify the original partition hashes, then write and read back `vendor_boot_b` and the first sector of `vbmeta_b`. Confirm the running kernel UUID and test the requested feature.
+
+To request an offline check, give the agent this prompt.
+
+> 读取 `docs/skills/tb710fu-build-flash/SKILL.md`，用已有 CI 产物和当前设备的签名包做离线检查。报告提交、内核 UUID 和校验结果，不签名、不重启、不刷写。
+
+**Validation scope.** The packaged scripts passed offline tests with a temporary signing key and saved partition backups. The earlier [PL202 build](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/50061522090) completed one on-device sleep and power-button wake cycle. Wi-Fi rejoined in about 22 seconds and all 20 gateway pings succeeded. The packaged scripts still need a live flash test.
+
 ## Cloud Build Workflows (GitHub Actions)
 
 All macOS arm64e builds run on GitHub `macos-26` runners (Xcode 26.6, Python 3.13) without committing any Apple binaries, IPSW members, credentials, or signing keys:
 
-1. **`macos-kernel.yml`** — Defaults to `stage: prelink`: builds the native arm64e XNU kernel, strictly prelinks it, and packages the fileset with `unixnu-wpa_supplicant` and the CoreAudio HAL. Use `native` for a compile/link-only check.
+1. [`macos-kernel.yml`](.github/workflows/macos-kernel.yml) defaults to `stage: prelink`. It builds and strictly prelinks arm64e XNU. The artifact carries `unixnu-wpa_supplicant` and the CoreAudio HAL separately. Updating either on the tablet requires a matching payload and trust cache. Use `native` for a compile/link-only check.
 2. **`macos-prelink.yml`** — Retries strict prelinking from an existing `stage: native` artifact.
 3. **`macos-gpu-addon.yml`** — Builds the zero-Vulkan L3 `NativeMetal` bundle (`AGXMetalA750.bundle` / `gpuaddon.bin`) and trustcache.
 4. **`macos-userdata.yml`** — Builds a clean APFS `data.dbr` seed image with optional local user auto-login provisioning.
-5. **`uefi-firmware.yml`** — Builds the 3 MiB TB710FU UEFI FD image (`firmware/overlay`).
+5. [`uefi.yml`](.github/workflows/uefi.yml) builds reviewed firmware. [`uefi-ufs.yml`](.github/workflows/uefi-ufs.yml) builds the experimental UFS variant.
 
 ### Local Host Checks (Linux / WSL / macOS)
 
 ```sh
 python3 scripts/check-tb710fu-audio-host.py
 python3 scripts/check-tb710fu-input-host.py
+python3 scripts/check-tb710fu-wifi-host.py
 python3 scripts/check-gop-display-abi.py
 python3 scripts/check-gop-display-layout.py
 ```

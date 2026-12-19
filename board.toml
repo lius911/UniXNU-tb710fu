@@ -148,6 +148,7 @@ kernel_args = [
   "data-persist=2",
   "apfs-boot-shim=1",
   "disable-watchdogd=1",
+  "-wdt_no_pmu",
   "aks=1",
   "aks-sls=3",
   "acm_fastsim=1",
@@ -185,7 +186,7 @@ kernel_args = [
   "tb710fu-backlight=2",
   "diag=1",
   "tum=g",
-  "tb710fu-gop-frame=1",
+  "-noprogress",
   "dpu-scanout=2",
   "wifi=5",
   "bt=4",
@@ -207,7 +208,7 @@ partially-occluded-display = 0
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x280000000"
+owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]

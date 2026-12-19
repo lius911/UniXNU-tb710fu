@@ -162,6 +162,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool gParked;  // gLock serializes the UI and standby radio requests.
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
@@ -537,7 +538,16 @@ int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
 // ---- Apple80211 ----
 void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  if (mhz >= 5925) {
+    c.channel = mhz == 5935 ? 2 : (mhz - 5950) / 5;
+    c.flags = 0x2 | 0x2000; /* 20 MHz + 6 GHz */
+  } else if (mhz >= 4900) {
+    c.channel = (mhz - 5000) / 5;
+    c.flags = 0x2 | 0x10; /* 20 MHz + 5 GHz */
+  } else {
+    c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5;
+    c.flags = 0x2 | 0x8; /* 20 MHz + 2.4 GHz */
+  }
 }
 void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
@@ -628,7 +638,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (rq.req_len < 3 * sizeof(in[0])) return EINVAL;
       if (int error = copy_in(rq, in, sizeof in)) return error;
       gUserJoin = true;
-      gPower = in[2] != 0;
+      __atomic_store_n(&gPower, in[2] != 0, __ATOMIC_RELEASE);
       gPowerReads = 0;
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
       if (!gPower) {
@@ -638,7 +648,9 @@ int apple80211(bool set, apple80211req &rq) {
         else { gLinkSuppressed = true; gAssocResult = kAssocFailed; }
       }
       else { gLinkSuppressed = false; }
-      nw_wifi_power(gPower);
+      lck_mtx_lock(gLock);
+      if (!gParked) nw_wifi_power(__atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
+      lck_mtx_unlock(gLock);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
       if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
@@ -657,12 +669,19 @@ int apple80211(bool set, apple80211req &rq) {
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
-      // joining or joined: a scan takes the radio off channel for seconds and the access point's beacons and handshake frames are missed, so
-      // the daemon gets the last results instead
-      if (st.state >= NW_STA_AUTH && nw_wifi_bss_count() > 0) {
+      // During an active handshake (AUTH/ASSOC/KEYS), avoid taking the radio off-channel.
+      // Once UP, allow directed SSID scans or periodic background refreshes (>= 15 s apart).
+      static uint64_t gLastJoinedScanNs = 0;
+      uint64_t nowScanNs = 0;
+      absolutetime_to_nanoseconds(mach_continuous_time(), &nowScanNs);
+      const bool handshakeActive = (st.state >= NW_STA_AUTH && st.state < NW_STA_UP);
+      const bool recentJoinedScan = (st.state == NW_STA_UP && ssidLength == 0 && gLastJoinedScanNs != 0 &&
+                                     nowScanNs - gLastJoinedScanNs < 15000000000ULL);
+      if ((handshakeActive || recentJoinedScan) && nw_wifi_bss_count() > 0) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      if (st.state == NW_STA_UP) gLastJoinedScanNs = nowScanNs;
       tb710fu_wifi_scan_retry_disarm();
       gScanning = 1; gScanCursor = 0; gResultsShown = 0;
       int result = nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
@@ -673,10 +692,12 @@ int apple80211(bool set, apple80211req &rq) {
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
       int error = copy_association(rq, a); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
-      // The station accepts open networks, WPA passphrases and a 32-byte PMK.
-      // Do not silently interpret an unknown cipher as a password or an open network.
-      if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+      // Accept open networks, 32-byte raw PMKs (cipher 6), and 8..63 byte passphrases or 64-byte hex PSKs
+      // across WPA/WPA2/WPA3-SAE/TKIP ciphers supplied by airportd.
+      const bool isRawPmk = (a.key_cipher == 6 && a.key_length == 32);
+      const bool isPassphrase = (a.key_length >= 8 && a.key_length <= 63);
+      const bool isHexPsk = (a.key_length == 64);
+      if (a.key_length && !isRawPmk && !isPassphrase && !isHexPsk) return EINVAL;
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
@@ -753,7 +774,18 @@ int apple80211(bool set, apple80211req &rq) {
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+    static const uint16_t known[] = {
+      /* 2.4 GHz Ch 1..13 */
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      /* 5 GHz UNII-1 (Ch 36..48) */
+      5180, 5200, 5220, 5240,
+      /* 5 GHz UNII-2A DFS (Ch 52..64) */
+      5260, 5280, 5300, 5320,
+      /* 5 GHz UNII-2C DFS (Ch 100..144) */
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      /* 5 GHz UNII-3 (Ch 149..165) */
+      5745, 5765, 5785, 5805, 5825
+    };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: case kBeaconScanCache: {
@@ -1157,4 +1189,37 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+
+
+// Called only by the wireless worker. Keep the user's switch separate from
+// the temporary radio shutdown and notify the supplicant via POWER_REQUEST.
+extern "C" void sheng_wifi_system_power(bool awake) {
+  if (!gLock) return; // Interface not yet registered.
+  nw_wifi_status before{};
+  if (!awake) nw_wifi_status_get(&before);
+  lck_mtx_lock(gLock);
+  gParked = !awake;
+  nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
+  lck_mtx_unlock(gLock);
+  if (!awake) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    if (pending || before.state >= NW_STA_AUTH) {
+      gAssocResult = kAssocFailed;
+      post_link_down(false, 0);
+      if (pending) post_association_result();
+    }
+  }
+  nw_wifi_step();
+  if (awake && gIf && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE)) {
+    nw_wifi_status st{};
+    nw_wifi_status_get(&st);
+    if (st.state == NW_STA_OFF) {
+      log(4, "wifi-net: radio failed to resume");
+      return;
+    }
+    gDriverAvailableScans = 0;
+    post_driver_available(true);
+  }
 }
