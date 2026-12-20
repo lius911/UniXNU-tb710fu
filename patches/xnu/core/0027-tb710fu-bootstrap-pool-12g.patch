@@ -1,0 +1,27 @@
+From: TB710FU 12GB experiment
+Subject: Native 4 KiB bootstrap pool for a window up to 10 GiB
+
+The 9 GiB-window build reserves 22 bootstrap pages: two roots plus up to ten
+L2 pages for each of the physical and virtual mappings.  A 10 GiB window
+(0x880000000..0xB00000000) needs more L2 tables; without them the bootstrap
+mapping exhausts the pool before arm_vm_init runs.
+
+Raise the non-Apple 4 KiB pool to 32 pages, which leaves room for a 10 GiB
+window and its 1 GiB-boundary straddle. Only the TB710FU non-Apple 4 KiB
+branch changes; Apple and 16 KiB builds keep their existing values.
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -118,9 +118,9 @@
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to ten L2 pages per mapping of up to 9 GiB.
++/* Native 4 KiB: two roots plus up to sixteen L2 pages per mapping of up to 10 GiB.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 22)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
