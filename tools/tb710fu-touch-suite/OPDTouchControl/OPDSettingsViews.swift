@@ -238,8 +238,8 @@ struct OPDDisplaySensorsSettingsView: View {
                     get: { store.displayRotationDeg },
                     set: { store.bridge.setDisplayRotationDeg($0, fromUser: true) }
                 )) {
-                    Text("0° 竖屏").tag(Int32(0))
-                    Text("90° 横屏").tag(Int32(90))
+                    Text("0° 横屏").tag(Int32(0))
+                    Text("90° 竖屏").tag(Int32(90))
                     Text("180° 倒置").tag(Int32(180))
                     Text("270° 反向").tag(Int32(270))
                 }
@@ -304,17 +304,20 @@ struct OPDDisplaySensorsSettingsView: View {
         }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        let targetHz = cur.refreshRate > 0 ? cur.refreshRate : 144.0
-        let hidpi = modes.filter { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }
-        let best = hidpi.min(by: { abs($0.refreshRate - targetHz) < abs($1.refreshRate - targetHz) })
-            ?? modes.first(where: { $0.width == tw && $0.height == th })
+        let targetHz = cur.refreshRate
+        let best = modes.first { $0.width == tw && $0.height == th &&
+            $0.pixelWidth == tw * 2 && $0.pixelHeight == th * 2 && abs($0.refreshRate - targetHz) < 0.5 }
         guard let best else {
             scaleStatus = "未找到 \(tw)×\(th) HiDPI 模式"
             return
         }
         var cfg: CGDisplayConfigRef?
-        CGBeginDisplayConfiguration(&cfg)
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
+        guard CGBeginDisplayConfiguration(&cfg) == .success, let cfg else { return }
+        guard CGConfigureDisplayWithDisplayMode(cfg, d, best, nil) == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            scaleStatus = "无法应用该显示模式"
+            return
+        }
         let err = CGCompleteDisplayConfiguration(cfg, .permanently)
         scaleStatus = err == .success ? String(format: "已切换至 %zux%zu pt @ %.0f Hz", tw, th, best.refreshRate) : "切换失败 err=\(err.rawValue)"
     }
@@ -330,31 +333,11 @@ struct OPDPowerSystemSettingsView: View {
 
     var body: some View {
         Form {
-            Section("电池健康与限充") {
-                Toggle("启用充电上限滞回保护", isOn: Binding(
-                    get: { telemetry.chargeLimitOn },
-                    set: { telemetry.setChargeLimit(enabled: $0) }
-                ))
-                HStack {
-                    Text("充电上限阈值")
-                    Slider(
-                        value: Binding(
-                            get: { Double(telemetry.chargeLimitPct) },
-                            set: { telemetry.chargeLimitPct = Int($0.rounded()) }
-                        ),
-                        in: 60...95,
-                        step: 5
-                    ) { editing in
-                        if !editing && telemetry.chargeLimitOn {
-                            telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
-                        }
-                    }
-                    .disabled(!telemetry.chargeLimitOn)
-                    Text("\(telemetry.chargeLimitPct)%")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 40, alignment: .trailing)
-                }
+            Section("设备控制") {
+                Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
+                Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))
+                Toggle("手写笔", isOn: Binding(get: { telemetry.pen }, set: { telemetry.setAccessory("pen", $0) }))
+                Toggle("电池防休眠", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
             }
 
             Section("菜单栏状态指示") {
@@ -385,23 +368,6 @@ struct OPDPowerSystemSettingsView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("双系统重启") {
-                HStack(spacing: 12) {
-                    Button {
-                        store.confirmAndReboot(toGbl: false)
-                    } label: {
-                        Label("重启到 Android", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    Button {
-                        store.confirmAndReboot(toGbl: true)
-                    } label: {
-                        Label("GBL Fastboot", systemImage: "bolt.horizontal.circle")
-                    }
-                }
-                Text("均会弹出二次确认窗口并先执行 Darwin.sync()。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .onAppear {

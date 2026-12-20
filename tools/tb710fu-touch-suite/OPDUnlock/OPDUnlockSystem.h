@@ -565,14 +565,18 @@ public:
         if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
             CFSetRef devs = IOHIDManagerCopyDevices(mgr);
             if (devs && CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4] = {};
-                CFSetGetValues(devs, (const void **)arr);
+                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
+                CFSetGetValues(devs, (const void **)arr.data());
                 if (IOHIDDeviceOpen(arr[0], kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
                     uint8_t buf[opd2515_touch::kTouchCtrlReportLen] = {};
                     CFIndex len = sizeof(buf);
                     if (IOHIDDeviceGetReport(arr[0], kIOHIDReportTypeFeature,
                                              opd2515_touch::kTouchCtrlReportId, buf, &len) == kIOReturnSuccess &&
-                        len == (CFIndex)sizeof(buf)) {
+                        (len == (CFIndex)sizeof(buf) || len == (CFIndex)sizeof(buf) - 1)) {
+                        if (len == (CFIndex)sizeof(buf) - 1) {
+                            memmove(buf + 1, buf, sizeof(buf) - 1);
+                            buf[0] = opd2515_touch::kTouchCtrlReportId;
+                        }
                         opd2515_touch::TouchControlDecoded dec = {};
                         if (opd2515_touch::decodeTouchControlReport(buf, opd2515_touch::defaultGestureConfig(), dec)) {
                             outMode = dec.mode;
@@ -599,8 +603,8 @@ public:
         if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
             CFSetRef devs = IOHIDManagerCopyDevices(mgr);
             if (devs && CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4] = {};
-                CFSetGetValues(devs, (const void **)arr);
+                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
+                CFSetGetValues(devs, (const void **)arr.data());
                 if (IOHIDDeviceOpen(arr[0], kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
                     uint8_t buf[opd2515_touch::kTouchCtrlReportLen] = {};
                     opd2515_touch::encodeTouchControlReport(
@@ -609,6 +613,11 @@ public:
                     ok = (IOHIDDeviceSetReport(arr[0], kIOHIDReportTypeFeature,
                                                opd2515_touch::kTouchCtrlReportId,
                                                buf, sizeof(buf)) == kIOReturnSuccess);
+                    if (!ok) {
+                        ok = (IOHIDDeviceSetReport(arr[0], kIOHIDReportTypeFeature,
+                                                   opd2515_touch::kTouchCtrlReportId,
+                                                   buf + 1, sizeof(buf) - 1) == kIOReturnSuccess);
+                    }
                     IOHIDDeviceClose(arr[0], kIOHIDOptionsTypeNone);
                 }
             }
@@ -630,8 +639,8 @@ public:
         if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
             CFSetRef devs = IOHIDManagerCopyDevices(mgr);
             if (devs && CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4] = {};
-                CFSetGetValues(devs, (const void **)arr);
+                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
+                CFSetGetValues(devs, (const void **)arr.data());
                 if (IOHIDDeviceOpen(arr[0], kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
                     opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
                     uint32_t norm = opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg));

@@ -19,7 +19,9 @@
 #include <string>
 #include <sys/sysctl.h>
 #include <vector>
-#include "Opd2515TouchGesture.h"
+#include "TB710FUMotion.h"
+#import <objc/message.h>
+#include "TB710FUTouchPoint.h"
 #include "Opd2515KbdProto.h"
 #include "OPDUnlockCore.h"
 
@@ -33,8 +35,19 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
         void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
         if (h) fn = (SLSSetDisplayRotationFn)dlsym(h, "SLSSetDisplayRotation");
     });
-    if (!fn) return kCGErrorNotImplemented;
-    return fn(d, deg);
+    if (fn && fn(d, deg) == kCGErrorSuccess) return kCGErrorSuccess;
+    // MonitorPanel only exposes the internal panel unambiguously on a single display.
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, nullptr, &count) || count != 1 || d != CGMainDisplayID())
+        return kCGErrorNotImplemented;
+    [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/MonitorPanel.framework"] load];
+    id mgr = [[NSClassFromString(@"MPDisplayMgr") alloc] init];
+    if (![mgr respondsToSelector:@selector(displays)]) return kCGErrorNotImplemented;
+    NSArray *displays = ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(displays));
+    id panel = displays.firstObject;
+    if (![panel respondsToSelector:@selector(setOrientation:)]) return kCGErrorNotImplemented;
+    ((void (*)(id, SEL, int))objc_msgSend)(panel, @selector(setOrientation:), (int)deg);
+    return kCGErrorSuccess;
 }
 
 static double currentEffectiveScale(CGDirectDisplayID d) {
@@ -52,6 +65,7 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
     BOOL landscape = (cw > ch);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
 
     size_t shortTarget = (size_t)llround(2000.0 / targetEff);
@@ -65,21 +79,21 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
     if (!modes) return;
 
     CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
         size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (pw != w * 2) continue;
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) { bestDiff = diff; best = m; }
+        if (pw != w * 2 || CGDisplayModeGetPixelHeight(m) != h * 2 || w != tw || h != th) continue;
+        if (fabs(CGDisplayModeGetRefreshRate(m) - hz) > 0.5) continue;
+        best = m;
+        break;
     }
     if (best) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-            CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-            CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+            if (CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL) == kCGErrorSuccess)
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            else CGCancelDisplayConfiguration(cfg);
         }
     }
     CFRelease(modes);
@@ -133,7 +147,7 @@ static int32_t readCurrentDisplayRotationDeg(void) {
 
 static BOOL isSessionOnConsole(void) {
     NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    if (!sess) return YES;
+    if (!sess || [sess[@"CGSSessionScreenIsLocked"] boolValue]) return NO;
     NSNumber *onCon = sess[(__bridge NSString *)kCGSessionOnConsoleKey];
     if (!onCon) return YES;
     return onCon.boolValue;
@@ -184,9 +198,13 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint32_t _lastActionSeq;
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
+    NSTimer *_orientationTimer;
+    int _candidateTurn, _stableSamples, _manualTurn;
+    NSTimeInterval _lastRotation;
     int32_t  _displayRotDeg;
     uint32_t _displayScaleMilli;
     dispatch_queue_t _displaySyncQueue;
+    uint64_t _displayGeneration;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
     BOOL     _rotationInFlight;
@@ -235,13 +253,7 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     // Exclude Lenovo TB710FU built-in Keys (power/volume, 0x17ef:0x0002) and Stylus (0x17ef:0x0007).
     if (vid == 0x17ef && (pid == 0x0002 || pid == 0x0007)) return YES;
     // TB710FU Keyboard (0x17ef:0x0004) is always registered in IORegistry even when Pogo keyboard is detached.
-    if (vid == 0x17ef && pid == 0x0004) {
-        int32_t pogoAttached = 0;
-        size_t sz = sizeof(pogoAttached);
-        if (sysctlbyname("kern.tb710fu_pogo_attached", &pogoAttached, &sz, NULL, 0) != 0 || pogoAttached == 0) {
-            return YES;
-        }
-    }
+    if (vid == 0x17ef && pid == 0x0004) return YES;
     CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
     if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
         if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo ||
@@ -277,6 +289,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _mode = opd2515_touch::kModeTouch;
         _modeSeq = 0;
         _imuOrient = -1;
+        _manualTurn = -1;
         _imuOrientSeq = 0;
         _displayRotDeg = 0;
         _displayScaleMilli = 0u;
@@ -313,12 +326,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
-    [self checkKernelOrientPropertyAnimated:NO];
     _displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
-    [self syncDisplayStateToUnlockDaemon];
     [self notifyStateChanged];
 
     __weak __typeof__(self) weakSelf = self;
+    [self updateOrientationTimer];
     _pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         OPDTouchBridge *s = weakSelf;
@@ -331,6 +343,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)stop {
     [self clearAllKeys];
     [self clearDirectTouchRect];
+    [_orientationTimer invalidate];
+    _orientationTimer = nil;
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -472,6 +486,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
     if (_rotationInFlight) return;
     int32_t cur = readCurrentDisplayRotationDeg();
+    if (fromUser && _orientationTimer) _manualTurn = tbReadQuarterTurn();
     if (norm == cur && norm == _displayRotDeg) {
         _cfg.displayRotation = (uint8_t)((norm / 90) & 3);
         [self pushConfigToKernelWithMode:0];
@@ -519,14 +534,14 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     } else {
         commit();
     }
-    (void)fromUser;
 }
 
 - (void)setAutoRotateEnableValue:(BOOL)v {
     _cfg.autoRotateEnable = v;
+    [self updateOrientationTimer];
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
-    if (v && !_cfg.rotationLocked && _imuOrient >= 0 && _imuOrient <= 3) {
+    if (v && !_cfg.rotationLocked && _imuOrient >= 0 && _imuOrient <= 3 && tbReadQuarterTurn() == _imuOrient) {
         int32_t targetDeg = _imuOrient * 90;
         if (targetDeg != _displayRotDeg) {
             [self setDisplayRotationDeg:targetDeg fromUser:NO];
@@ -537,12 +552,13 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)setRotationLockedValue:(BOOL)v {
     if (_cfg.rotationLocked == v) return;
     _cfg.rotationLocked = v;
+    [self updateOrientationTimer];
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
     if (self.onOrientationHUD) {
         self.onOrientationHUD(_displayRotDeg, v, YES);
     }
-    if (!v && _cfg.autoRotateEnable && _imuOrient >= 0 && _imuOrient <= 3) {
+    if (!v && _cfg.autoRotateEnable && _imuOrient >= 0 && _imuOrient <= 3 && tbReadQuarterTurn() == _imuOrient) {
         int32_t targetDeg = _imuOrient * 90;
         if (targetDeg != _displayRotDeg) {
             [self setDisplayRotationDeg:targetDeg fromUser:NO];
@@ -584,9 +600,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
-        [s checkKernelOrientPropertyAnimated:NO];
         s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
-        [s syncDisplayStateToUnlockDaemon];
     });
 }
 
@@ -612,6 +626,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)syncDisplayStateToUnlockDaemon {
     if (!isSessionOnConsole() || !_displaySyncQueue) return;
+    ++_displayGeneration;
     int32_t liveDeg = readCurrentDisplayRotationDeg();
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
     uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
@@ -632,14 +647,26 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)reconcileDisplayStateFromUnlockDaemon {
-    if (!isSessionOnConsole()) return;
-    std::string resp;
-    if (!unlockDaemonRpc("{\"cmd\":\"get_display_state\"}", resp)) return;
-    bool present = false;
-    if (!opd_unlock::json_detail::findJsonBool(resp, "present", present) || !present) return;
-    opd_unlock::DisplayAlignState saved;
-    if (!opd_unlock::parseDisplayStateJson(resp, saved)) return;
+    if (!isSessionOnConsole() || !_displaySyncQueue) return;
+    const uint64_t generation = ++_displayGeneration;
+    __weak OPDTouchBridge *weakSelf = self;
+    dispatch_async(_displaySyncQueue, ^{
+        std::string resp;
+        bool present = false;
+        opd_unlock::DisplayAlignState saved{};
+        const bool valid = unlockDaemonRpc("{\"cmd\":\"get_display_state\"}", resp) &&
+            opd_unlock::json_detail::findJsonBool(resp, "present", present) && present &&
+            opd_unlock::parseDisplayStateJson(resp, saved);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            OPDTouchBridge *s = weakSelf;
+            if (!s || generation != s->_displayGeneration || !isSessionOnConsole()) return;
+            if (valid) [s applySavedDisplay:saved];
+            if (!s->_rotationInFlight) [s syncDisplayStateToUnlockDaemon];
+        });
+    });
+}
 
+- (void)applySavedDisplay:(opd_unlock::DisplayAlignState)saved {
     // Respect desktop's authoritative user defaults for lock/autoRotate while honoring saved rotationDeg
     saved.autoRotateEnable  = _cfg.autoRotateEnable ? true : false;
     saved.rotationLocked    = _cfg.rotationLocked ? true : false;
@@ -687,8 +714,16 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                                 IOHIDReportType type, uint32_t reportID,
                                 uint8_t *report, CFIndex length) {
     (void)result; (void)sender; (void)type;
-    if (!report) return;
-    if (!((reportID == 3u && length >= 62) || (reportID == 1u && length >= (CFIndex)opd2515_touch::kTouchReportLen))) return;
+    if (!report || result != kIOReturnSuccess || type != kIOHIDReportTypeInput) return;
+    if (reportID == 3u && length == 61) {
+        uint8_t full[62] = {3};
+        memcpy(full + 1, report, 61);
+        [(__bridge OPDTouchBridge *)ctx handleRawTouchReport:full length:sizeof(full)];
+        return;
+    }
+    if (!((reportID == 3u && length == 62) ||
+          (reportID == 1u && length == (CFIndex)opd2515_touch::kTouchReportLen)) ||
+        report[0] != reportID) return;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     [self handleRawTouchReport:report length:(size_t)length];
 }
@@ -731,18 +766,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        if (isTb710fu) {
-            _lastTouchNormX = (double)firstX / 32767.0;
-            _lastTouchNormY = (double)firstY / 32767.0;
-        } else {
-            int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
-            uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
-            int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
-            opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
-            opd2515_touch::logicalBoundsForRotation(rot, maxX, maxY);
-            _lastTouchNormX = (maxX > 0) ? ((double)lx / (double)maxX) : 0.0;
-            _lastTouchNormY = (maxY > 0) ? ((double)ly / (double)maxY) : 0.0;
-        }
+        tbLogicalTouchPoint(firstX, firstY, isTb710fu, _cfg.displayRotation,
+                            _lastTouchNormX, _lastTouchNormY);
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);
     } else if (prev != 0u && mask == 0u) {
@@ -778,8 +803,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
         if (devs) {
             if (CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4];
-                CFSetGetValues(devs, (const void **)arr);
+                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
+                CFSetGetValues(devs, (const void **)arr.data());
                 [self attachControlDevice:arr[0]];
             }
             CFRelease(devs);
@@ -818,6 +843,12 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             if (pid) CFRelease(pid);
             if (pidVal == 0x9969) {
                 _ctrlService = svc;
+                // Start at the current sequence so restarting OPD cannot replay a lock or toggle.
+                CFTypeRef seq = IORegistryEntryCreateCFProperty(svc, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
+                _lastActionSeq = 0;
+                if (seq && CFGetTypeID(seq) == CFNumberGetTypeID())
+                    CFNumberGetValue((CFNumberRef)seq, kCFNumberSInt32Type, &_lastActionSeq);
+                if (seq) CFRelease(seq);
                 break;
             }
             IOObjectRelease(svc);
@@ -841,8 +872,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
         if (devs) {
             if (CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4];
-                CFSetGetValues(devs, (const void **)arr);
+                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
+                CFSetGetValues(devs, (const void **)arr.data());
                 [self attachControlDevice:arr[0]];
             }
             CFRelease(devs);
@@ -879,20 +910,17 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
         if (seq != 0u && seq != _lastActionSeq) {
-            BOOL hadPrev = (_lastActionSeq != 0u);
             _lastActionSeq = seq;
-            if (hadPrev || seq >= 1u) {
-                if (act == opd2515_touch::kGestKeyShowDesktop) {
-                    sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
-                } else if (act == opd2515_touch::kGestKeyLaunchpad) {
-                    sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
-                } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
-                    if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
-                } else if (act == opd2515_touch::kGestKeyControlCenter) {
-                    if (self.onTogglePanelRequested) self.onTogglePanelRequested();
-                } else if (act == opd2515_touch::kGestKeyLockScreen) {
-                    if (self.onLockScreenRequested) self.onLockScreenRequested();
-                }
+            if (act == opd2515_touch::kGestKeyShowDesktop) {
+                sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
+            } else if (act == opd2515_touch::kGestKeyLaunchpad) {
+                sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
+            } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
+                if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+            } else if (act == opd2515_touch::kGestKeyControlCenter) {
+                if (self.onTogglePanelRequested) self.onTogglePanelRequested();
+            } else if (act == opd2515_touch::kGestKeyLockScreen) {
+                if (self.onLockScreenRequested) self.onLockScreenRequested();
             }
         }
     }
@@ -900,47 +928,52 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     if (sRef) CFRelease(sRef);
 }
 
+- (void)updateOrientationTimer {
+    if (geteuid() < 500 || !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+        [_orientationTimer invalidate];
+        _orientationTimer = nil;
+        _manualTurn = -1;
+        _stableSamples = 0;
+        return;
+    }
+    if (_orientationTimer) return;
+    __weak __typeof__(self) weakSelf = self;
+    _orientationTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf checkKernelOrientProperty];
+    }];
+    _orientationTimer.tolerance = 0.04;
+}
+
 - (void)checkKernelOrientProperty {
     [self checkKernelOrientPropertyAnimated:_rotationAnimation];
 }
 
 - (void)checkKernelOrientPropertyAnimated:(BOOL)animated {
-    if (!_ctrlService) return;
-    // Never trigger SLSSetDisplayRotation / transition windows while off-console (lockscreen/loginwindow)
-    if (!isSessionOnConsole()) return;
-    CFNumberRef oRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515Orient"), kCFAllocatorDefault, 0);
-    CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515OrientSeq"), kCFAllocatorDefault, 0);
-    if (oRef && sRef && CFGetTypeID(oRef) == CFNumberGetTypeID() && CFGetTypeID(sRef) == CFNumberGetTypeID()) {
-        int32_t o = -1;
-        uint32_t seq = 0u;
-        CFNumberGetValue(oRef, kCFNumberSInt32Type, &o);
-        CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
-        BOOL valid = (o >= 0 && o <= 3);
-        BOOL seqChanged = (seq != 0u && seq != _imuOrientSeq);
-        BOOL needsReconcile = (valid && _cfg.autoRotateEnable && !_cfg.rotationLocked &&
-                               !animated && (o * 90) != _displayRotDeg);
-        if (seqChanged || needsReconcile) {
-            _imuOrient = o;
-            if (seq != 0u) _imuOrientSeq = seq;
-            _cfg.imuValid = valid;
-            _cfg.imuOrient = valid ? (uint8_t)o : 0u;
-            [self writeSharedRotationState];
-            [self notifyStateChanged];
-            if (_cfg.imuValid && _cfg.autoRotateEnable && !_cfg.rotationLocked) {
-                int32_t targetDeg = o * 90;
-                if (targetDeg != _displayRotDeg) {
-                    [self setDisplayRotationDeg:targetDeg fromUser:NO animated:animated];
-                }
-            }
-        }
+    if (geteuid() < 500 || !isSessionOnConsole() || _rotationInFlight) return;
+    const int turn = tbReadQuarterTurn();
+    if (_candidateTurn != turn) { _candidateTurn = turn; _stableSamples = 0; }
+    if (_stableSamples < 3) ++_stableSamples;
+    if (_stableSamples < 3) return;
+    if (turn >= 0 && turn != _manualTurn) _manualTurn = -1;
+    if (_imuOrient != turn) {
+        _imuOrient = turn;
+        ++_imuOrientSeq;
+        _cfg.imuValid = turn >= 0;
+        _cfg.imuOrient = turn >= 0 ? (uint8_t)turn : 0;
+        [self writeSharedRotationState];
+        [self notifyStateChanged];
     }
-    if (oRef) CFRelease(oRef);
-    if (sRef) CFRelease(sRef);
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (turn >= 0 && turn != _manualTurn && _cfg.autoRotateEnable && !_cfg.rotationLocked &&
+        turn * 90 != _displayRotDeg && now - _lastRotation >= 2.0) {
+        _lastRotation = now;
+        [self setDisplayRotationDeg:turn * 90 fromUser:NO animated:animated];
+    }
 }
 
 - (void)handleKernelModePropertyChange {
     [self checkKernelGestureAction];
-    [self checkKernelOrientProperty];
     uint32_t newMode = _mode, newSeq = _modeSeq;
     if ([self readKernelModeFromIORegistry:&newMode seq:&newSeq]) {
         BOOL changed = (newMode != _mode) || (newSeq != _modeSeq && _modeSeq != 0);
@@ -1134,14 +1167,23 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         }
         CFRelease(devs);
     }
-    _hasExternalHardwareKeyboard = (_extKbdSet.count > 0);
+    [self refreshHardwareKeyboard];
 }
 
 - (void)handleExternalKeyboardDevice:(IOHIDDeviceRef)dev added:(BOOL)added {
     NSValue *key = [NSValue valueWithPointer:dev];
     if (added) [_extKbdSet addObject:key];
     else       [_extKbdSet removeObject:key];
-    BOOL nowHas = (_extKbdSet.count > 0);
+    [self refreshHardwareKeyboard];
+}
+
+- (void)refreshHardwareKeyboard {
+    int attached = 0, enabled = 0;
+    size_t n = sizeof(attached);
+    BOOL pogo = !sysctlbyname("kern.tb710fu_pogo_attached", &attached, &n, nullptr, 0) && attached == 1;
+    n = sizeof(enabled);
+    pogo = pogo && !sysctlbyname("kern.tb710fu_pogo", &enabled, &n, nullptr, 0) && enabled == 1;
+    BOOL nowHas = pogo || _extKbdSet.count > 0;
     if (nowHas != _hasExternalHardwareKeyboard) {
         _hasExternalHardwareKeyboard = nowHas;
         if (self.onExternalKeyboardChanged) self.onExternalKeyboardChanged(nowHas);
@@ -1414,7 +1456,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 
 - (void)onExternalControlAction:(NSNotification *)note {
     NSString *obj = [note.object isKindOfClass:[NSString class]] ? (NSString *)note.object : nil;
-    if (!obj) return;
+    if (!obj || geteuid() < 500 || !isSessionOnConsole()) return;
     NSRange eq = [obj rangeOfString:@"="];
     if (eq.location == NSNotFound) return;
     NSString *action = [obj substringToIndex:eq.location];
@@ -1426,6 +1468,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     } else if ([action isEqualToString:@"rotation_lock"]) {
         [self setRotationLockedValue:[val isEqualToString:@"1"]];
     } else if ([action isEqualToString:@"auto_rotate"]) {
+        if ([val isEqualToString:@"1"]) [self setRotationLockedValue:NO];
         [self setAutoRotateEnableValue:[val isEqualToString:@"1"]];
     }
     if (self.onControlAction) {
@@ -1435,18 +1478,27 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis
                                         alsEnable:(BOOL)als
+                                            torch:(BOOL)torch
+                                        doubleTap:(BOOL)doubleTap
+                                              pen:(BOOL)pen
+                                        keepAwake:(BOOL)awake
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct {
     static NSString *sLastJson = nil;
     NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
                        : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
     NSDictionary *dict = @{
+        @"publisherPID": @(getpid()),
         @"touchMode": modeName,
         @"keyboardVisible": @(kbdVis),
         @"rotationLocked": @(_cfg.rotationLocked),
         @"rotationDeg": @(_displayRotDeg),
-        @"autoRotate": @(_cfg.autoRotateEnable),
+        @"autoRotate": @(_cfg.autoRotateEnable && !_cfg.rotationLocked),
         @"alsEnable": @(als),
+        @"torch": @(torch),
+        @"doubleTap": @(doubleTap),
+        @"pen": @(pen),
+        @"keepAwake": @(awake),
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),
     };
@@ -1454,14 +1506,16 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (!data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (sLastJson && [sLastJson isEqualToString:json]) return;
+    if (![data writeToFile:kControlStatePath options:NSDataWritingAtomic error:nil]) return;
     sLastJson = json;
-    [data writeToFile:kControlStatePath options:NSDataWritingAtomic error:nil];
     opd_reload_control_center();
 }
 
 - (void)pollKernelModeAndPrefsLight {
     if (!isSessionOnConsole()) return;
-    [self checkKernelOrientProperty];
+    [self updateOrientationTimer];
+    [self refreshHardwareKeyboard];
+    [self checkKernelGestureAction];
     int32_t nowDeg = readCurrentDisplayRotationDeg();
     uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
     BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
