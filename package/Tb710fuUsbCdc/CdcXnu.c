@@ -1141,6 +1141,10 @@ static void cdc_exec_pending_cmd(void)
                     (unsigned long long)tb710fu_diag_outside_count_before_span,
                     (unsigned long long)tb710fu_diag_outside_low, (unsigned long long)tb710fu_diag_outside_high);
         }
+        {
+            extern void tb710fu_chosen_memory_dump(void) __attribute__((weak_import));
+            if (tb710fu_chosen_memory_dump) tb710fu_chosen_memory_dump();
+        }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
