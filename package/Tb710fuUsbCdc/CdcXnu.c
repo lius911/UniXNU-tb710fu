@@ -1132,16 +1132,6 @@ static void cdc_exec_pending_cmd(void)
                 (unsigned long long)max_mem, (unsigned long long)max_mem_actual,
                 (unsigned long long)mem_actual, (unsigned long long)sane_size);
         {
-            extern uint64_t tb710fu_diag_outside_wanted, tb710fu_diag_outside_have, tb710fu_diag_outside_pairs;
-            extern uint64_t tb710fu_diag_outside_pass, tb710fu_diag_outside_count_before_span;
-            extern uint64_t tb710fu_diag_outside_low, tb710fu_diag_outside_high;
-            cdc_log("TB710FU MEM: diag wanted=%llu have=%llu raw_pairs=%llu pass=%llu count_pre_span=%llu low=0x%llx high=0x%llx\n",
-                    (unsigned long long)tb710fu_diag_outside_wanted, (unsigned long long)tb710fu_diag_outside_have,
-                    (unsigned long long)tb710fu_diag_outside_pairs, (unsigned long long)tb710fu_diag_outside_pass,
-                    (unsigned long long)tb710fu_diag_outside_count_before_span,
-                    (unsigned long long)tb710fu_diag_outside_low, (unsigned long long)tb710fu_diag_outside_high);
-        }
-        {
             extern void tb710fu_chosen_memory_dump(void) __attribute__((weak_import));
             if (tb710fu_chosen_memory_dump) tb710fu_chosen_memory_dump();
         }
