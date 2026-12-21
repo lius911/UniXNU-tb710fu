@@ -555,3 +555,50 @@ extern "C" void tb710fu_ioreg_dump(const char *filter)
     iterator->release();
 #endif
 }
+
+/* Temporary diagnostic: dump the IODeviceTree /chosen memory-range tables
+ * that DarwinBoot filled in, through the same IORegistry plane the ioreg
+ * verb already uses. No XNU boot path is touched. */
+extern "C" void tb710fu_chosen_memory_dump(void)
+{
+    auto iterator = IORegistryIterator::iterateOver(gIODTPlane,
+                                                   kIORegistryIterateRecursively);
+    if (!iterator) { printf("TB710FU CHOSEN: iterator unavailable\n"); return; }
+    unsigned visited = 0u, found = 0u;
+    while (IORegistryEntry *entry = iterator->getNextObject()) {
+        ++visited;
+        const char *name = entry->getName();
+        if (!name || strcmp(name, "chosen") != 0) continue;
+        ++found;
+        static const char *const names[] = {
+            "darwinboot-memory-size", "darwinboot-memory-floor",
+            "darwinboot-memory-outside", "darwinboot-memory-excluded",
+            "darwinboot-memory-outside-kept"
+        };
+        for (unsigned k = 0; k < sizeof(names)/sizeof(names[0]); ++k) {
+            OSObject *obj = entry->getProperty(names[k]);
+            OSData *d = OSDynamicCast(OSData, obj);
+            if (!d) { printf("TB710FU CHOSEN: %s missing\n", names[k]); continue; }
+            const unsigned int len = d->getLength();
+            const unsigned char *b = (const unsigned char *)d->getBytesNoCopy();
+            if (len == 8) {
+                unsigned long long v = 0;
+                for (unsigned i = 0; i < 8; ++i) v |= (unsigned long long)b[i] << (8*i);
+                printf("TB710FU CHOSEN: %s = 0x%llx\n", names[k], v);
+                continue;
+            }
+            unsigned n = len / 16u; if (n > 10u) n = 10u;
+            printf("TB710FU CHOSEN: %s len=%u ranges(first %u):\n", names[k], len, n);
+            for (unsigned i = 0; i < n; ++i) {
+                unsigned long long bb=0, sz=0;
+                for (unsigned j=0;j<8;++j) { bb |= (unsigned long long)b[i*16u+j] << (8*j); sz |= (unsigned long long)b[i*16u+8u+j] << (8*j); }
+                if (sz) printf("TB710FU CHOSEN:   [%u] base=0x%llx size=0x%llx\n", i, bb, sz);
+            }
+        }
+    }
+    printf("TB710FU CHOSEN: end visited=%u found=%u\n", visited, found);
+#if !defined(IOKIT_ENABLE_SHARED_PTR)
+    iterator->release();
+#endif
+}
+
