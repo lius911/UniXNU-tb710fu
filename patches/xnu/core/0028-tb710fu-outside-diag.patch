@@ -1,0 +1,47 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1,3 +1,11 @@
++uint64_t tb710fu_diag_outside_wanted;
++uint64_t tb710fu_diag_outside_have;
++uint64_t tb710fu_diag_outside_pairs;
++uint64_t tb710fu_diag_outside_pass;
++uint64_t tb710fu_diag_outside_count_before_span;
++uint64_t tb710fu_diag_outside_low;
++uint64_t tb710fu_diag_outside_high;
++
+ static void
+ arm_vm_outside_init(void)
+ {
+@@ -9,24 +17,31 @@
+ 	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
+ 
+ 	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));
++	tb710fu_diag_outside_wanted = wanted;
+ 	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
+ 		return;
+ 	}
++	tb710fu_diag_outside_have = 1;
+ 	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
+ 		reserved = NULL;
+ 		reserved_size = 0;
+ 	}
+ 	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++		tb710fu_diag_outside_pairs++;
+ 		if (end <= base || base < gDramBase || end > gPhysBase) {
+ 			continue;
+ 		}
++		tb710fu_diag_outside_pass++;
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+ 	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
+ 	}
++	tb710fu_diag_outside_count_before_span = arm_vm_outside_count;
++	tb710fu_diag_outside_low = low;
++	tb710fu_diag_outside_high = high;
+ 	if (arm_vm_outside_count == 0) {
+ 		return;
+ 	}
