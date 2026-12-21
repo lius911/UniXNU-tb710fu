@@ -1132,14 +1132,40 @@ static void cdc_exec_pending_cmd(void)
                 (unsigned long long)max_mem, (unsigned long long)max_mem_actual,
                 (unsigned long long)mem_actual, (unsigned long long)sane_size);
         {
-            extern uint64_t tb710fu_diag_outside_wanted, tb710fu_diag_outside_have, tb710fu_diag_outside_pairs;
-            extern uint64_t tb710fu_diag_outside_pass, tb710fu_diag_outside_count_before_span;
-            extern uint64_t tb710fu_diag_outside_low, tb710fu_diag_outside_high;
-            cdc_log("TB710FU MEM: diag wanted=%llu have=%llu raw_pairs=%llu pass=%llu count_pre_span=%llu low=0x%llx high=0x%llx\n",
-                    (unsigned long long)tb710fu_diag_outside_wanted, (unsigned long long)tb710fu_diag_outside_have,
-                    (unsigned long long)tb710fu_diag_outside_pairs, (unsigned long long)tb710fu_diag_outside_pass,
-                    (unsigned long long)tb710fu_diag_outside_count_before_span,
-                    (unsigned long long)tb710fu_diag_outside_low, (unsigned long long)tb710fu_diag_outside_high);
+            typedef void *tb_dte;
+            extern int SecureDTLookupEntry(const void *, const char *, tb_dte *);
+            extern int SecureDTGetProperty(tb_dte, const char *, const void **, unsigned int *);
+            tb_dte chosen = 0;
+            const unsigned char *pairs = 0;
+            unsigned int pairs_size = 0;
+            int rc = SecureDTLookupEntry(0, "/chosen", &chosen);
+            cdc_log("TB710FU DT: chosen rc=%d\n", rc);
+            if (rc == 0) {
+                int rc2 = SecureDTGetProperty(chosen, "darwinboot-memory-outside", (const void **)&pairs, &pairs_size);
+                cdc_log("TB710FU DT: outside rc=%d size=%u\n", rc2, pairs_size);
+                if (rc2 == 0 && pairs != 0) {
+                    unsigned int n = pairs_size / 16u;
+                    if (n > 12u) n = 12u;
+                    for (unsigned int i = 0; i < n; ++i) {
+                        uint64_t b = 0, sz = 0;
+                        __builtin_memcpy(&b, pairs + i * 16u, 8);
+                        __builtin_memcpy(&sz, pairs + i * 16u + 8u, 8);
+                        cdc_log("TB710FU DT: outside[%u] base=0x%llx size=0x%llx\n", i, (unsigned long long)b, (unsigned long long)sz);
+                    }
+                }
+                const unsigned char *ep = 0; unsigned int esz = 0;
+                int rc3 = SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (const void **)&ep, &esz);
+                cdc_log("TB710FU DT: excluded rc=%d size=%u\n", rc3, esz);
+                if (rc3 == 0 && ep != 0) {
+                    unsigned int n = esz / 16u; if (n > 12u) n = 12u;
+                    for (unsigned int i = 0; i < n; ++i) {
+                        uint64_t b = 0, sz = 0;
+                        __builtin_memcpy(&b, ep + i * 16u, 8);
+                        __builtin_memcpy(&sz, ep + i * 16u + 8u, 8);
+                        if (sz) cdc_log("TB710FU DT: excluded[%u] base=0x%llx size=0x%llx\n", i, (unsigned long long)b, (unsigned long long)sz);
+                    }
+                }
+            }
         }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
