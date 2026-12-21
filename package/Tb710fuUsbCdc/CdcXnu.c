@@ -763,7 +763,8 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads", "iris"
+        "threads", "iris",
+        "mem"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -948,6 +949,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
     cdc_log("TB710FU SHELL:   iris            Inspect Iris Apps SMMU routes\n");
+    cdc_log("TB710FU SHELL:   mem             memory window / outside adoption counters\n");
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
     cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
@@ -1118,6 +1120,17 @@ static void cdc_exec_pending_cmd(void)
             if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf)))
                 cdc_log("%s", iris_buf);
         }
+        return;
+    } else if (cmd == 24u) {
+        extern uint64_t arm_vm_outside_base, arm_vm_outside_end;
+        extern uint32_t ml_outside_memory_pages, ml_outside_memory_refused;
+        extern uint64_t max_mem, max_mem_actual, mem_actual, sane_size;
+        cdc_log("TB710FU MEM: outside_base=0x%llx outside_end=0x%llx adopted_pages=%u refused_pages=%u\n",
+                (unsigned long long)arm_vm_outside_base, (unsigned long long)arm_vm_outside_end,
+                ml_outside_memory_pages, ml_outside_memory_refused);
+        cdc_log("TB710FU MEM: max_mem=%llu max_mem_actual=%llu mem_actual=%llu sane_size=%llu\n",
+                (unsigned long long)max_mem, (unsigned long long)max_mem_actual,
+                (unsigned long long)mem_actual, (unsigned long long)sane_size);
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
