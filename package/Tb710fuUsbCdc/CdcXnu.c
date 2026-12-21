@@ -1131,35 +1131,6 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU MEM: max_mem=%llu max_mem_actual=%llu mem_actual=%llu sane_size=%llu\n",
                 (unsigned long long)max_mem, (unsigned long long)max_mem_actual,
                 (unsigned long long)mem_actual, (unsigned long long)sane_size);
-        {
-            extern unsigned int IORegistryEntryFromPath(unsigned int, const char *);
-            extern void *IORegistryEntryCreateCFProperty(unsigned int, void *, void *, unsigned int);
-            extern void *CFStringCreateWithCString(void *, const char *, unsigned int);
-            extern unsigned long CFDataGetLength(void *);
-            extern const unsigned char *CFDataGetBytePtr(void *);
-            extern void CFRelease(void *);
-            unsigned int e = IORegistryEntryFromPath(0, "IODeviceTree:/chosen");
-            cdc_log("TB710FU IOKIT: chosen entry=0x%x\n", e);
-            if (e) {
-                void *key = CFStringCreateWithCString(0, "darwinboot-memory-outside", 0x08000100);
-                void *data = key ? IORegistryEntryCreateCFProperty(e, key, 0, 0) : 0;
-                cdc_log("TB710FU IOKIT: outside prop=%p\n", data);
-                if (data) {
-                    unsigned long n = CFDataGetLength(data);
-                    const unsigned char *pp = CFDataGetBytePtr(data);
-                    cdc_log("TB710FU IOKIT: outside size=%lu\n", n);
-                    unsigned int k = (unsigned int)(n / 16u); if (k > 12u) k = 12u;
-                    for (unsigned int i = 0; i < k; ++i) {
-                        uint64_t b=0, sz=0;
-                        __builtin_memcpy(&b, pp + i*16u, 8);
-                        __builtin_memcpy(&sz, pp + i*16u + 8u, 8);
-                        cdc_log("TB710FU IOKIT: outside[%u] base=0x%llx size=0x%llx\n", i, (unsigned long long)b, (unsigned long long)sz);
-                    }
-                    CFRelease(data);
-                }
-                if (key) CFRelease(key);
-            }
-        }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
