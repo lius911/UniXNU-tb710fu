@@ -71,8 +71,12 @@ jobs:
         run: |
           set -euo pipefail
           # Use the runner image's preinstalled Homebrew LLVM 20 rather than
-          # compiling LLVM from source on the Intel macOS 26 image.
-          echo "$(brew --prefix llvm@20)/bin" >> "$GITHUB_PATH"
+          # compiling LLVM from source on the Intel macOS 26 image.  The
+          # archiver bundles hard-code /usr/local/opt/llvm/bin/llvm-objcopy.
+          LLVM20="$(brew --prefix llvm@20)"
+          test -x "$LLVM20/bin/llvm-objcopy"
+          echo "$LLVM20/bin" >> "$GITHUB_PATH"
+          ln -sfn "$LLVM20" /usr/local/opt/llvm
           brew install mtools dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
