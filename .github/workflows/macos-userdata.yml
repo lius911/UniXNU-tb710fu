@@ -58,7 +58,7 @@ defaults:
 jobs:
   boot-shims:
     if: ${{ inputs.include_iris_firmware || (!inputs.build_data_seed && !inputs.build_root_image && !inputs.build_gpu_addon) }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -129,7 +129,7 @@ jobs:
           retention-days: 7
   seed:
     if: ${{ inputs.build_data_seed }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -204,7 +204,7 @@ jobs:
 
   userdata:
     if: ${{ inputs.build_root_image }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -284,7 +284,7 @@ jobs:
   gpu-addon:
     if: ${{ inputs.build_gpu_addon }}
     name: macos27 GPU addon (NativeAdrenoMetal + Turnip)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
