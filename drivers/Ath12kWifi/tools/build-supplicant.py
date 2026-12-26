@@ -22,6 +22,14 @@ output.mkdir(exist_ok=True)
 (output / "report.json").unlink(missing_ok=True)
 compiler = shutil.which("clang")
 if not compiler: raise SystemExit("clang is required")
+# The Intel macOS runner's Homebrew LLVM 20 does not turn on arm64e pointer
+# authentication code generation for this target by default.  Without it,
+# indirect calls compile to plain blr while dlsym() returns PAC-signed
+# function pointers, which faults with PAC_EXCEPTION on the first call.
+PTRAUTH_FLAGS = [
+    "-fptrauth-calls", "-fptrauth-returns", "-fptrauth-intrinsics",
+    "-fptrauth-indirect-gotos", "-fptrauth-auth-traps",
+]
 flags = ["-O2", "-g", "-Wall", "-MMD", "-Werror=implicit-function-declaration",
          "-I" + str(root / "include"), "-I" + str(root / "userspace"),
          "-I" + str(root / "out/wpa-src/wpa_supplicant")]
@@ -31,6 +39,7 @@ if args.target in ("ios", "macos"):
                                   text=True).strip()
     link = ["-target", "arm64e-apple-ios27.0" if args.target == "ios" else "arm64e-apple-macos27.0", "-isysroot", sdk]
     flags += link
+    flags += PTRAUTH_FLAGS
 # The internal backend lacks the EC primitives required by SAE and OWE.
 # Build a target-specific static library. A host Homebrew dylib cannot
 # satisfy an arm64e launch daemon on a clean tablet.
@@ -60,8 +69,9 @@ if args.target in ("ios", "macos"):
             env = dict(os.environ, CC=compiler, SDKROOT=sdk)
             subprocess.run(["./Configure", platform, "no-shared", "no-tests", "no-module",
                             "no-asm", "--target=" + link[1]], cwd=source, env=env, check=True)
+            crypto_cflags = " ".join(["-arch", "arm64e", *PTRAUTH_FLAGS])
             for goal in ("build_generated", "libcrypto.a"):
-                subprocess.run(["make", "-s", f"-j{args.jobs}", "CNF_CFLAGS=-arch arm64e",
+                subprocess.run(["make", "-s", f"-j{args.jobs}", f"CNF_CFLAGS={crypto_cflags}",
                                 goal], cwd=source, env=env, check=True)
             subprocess.run(["lipo", str(source / lib.name), "-verify_arch", "arm64e"], check=True)
             stage = base / "static"
