@@ -31,7 +31,7 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out TB710FU repo
@@ -62,9 +62,12 @@ jobs:
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
+          LLVM20="$(brew --prefix llvm@20)"
+          test -x "$LLVM20/bin/llvm-objcopy"
+          ln -sfn "$LLVM20" /usr/local/opt/llvm
+          echo "$LLVM20/bin" >> "$GITHUB_PATH"
+          brew install bison ninja
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 --version
