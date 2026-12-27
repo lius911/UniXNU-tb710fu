@@ -551,6 +551,50 @@ void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
   if (mhz >= 4900) { c.channel = (mhz - (mhz < 5000 ? 4000 : 5000)) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
 }
+// A WPA/WPA2 mixed AP advertises both a WPA1 vendor IE and an RSN IE.  The
+// system's Apple80211Associate2 rejects that combination with "WPA IE present,
+// use WPA2-Personal (8) only" (-3903) before the request reaches this driver.
+// Report only the RSN view to Apple80211 for such an AP; the supplicant's own
+// cfg80211 scan still receives the complete IEs and can associate normally.
+// WPA1-only APs keep their WPA IE because there is no RSN IE to replace it.
+static uint16_t scan_elements(const nw_bss_info &b, uint8_t *dst, size_t room) {
+  const uint8_t *ie = b.ie;
+  const size_t len = b.ie_len;
+  bool rsn = false;
+  size_t off = 0;
+  while (off + 2 <= len) {
+    const uint8_t id = ie[off], elen = ie[off + 1];
+    if (off + 2u + elen > len) break;
+    if (id == 48 && elen >= 2) rsn = true;
+    off += 2u + elen;
+  }
+  size_t out = 0;
+  off = 0;
+  while (off + 2 <= len) {
+    const uint8_t id = ie[off], elen = ie[off + 1];
+    if (off + 2u + elen > len) break;
+    const bool wpa1 = rsn && id == 221 && elen >= 4 &&
+                      ie[off + 2] == 0x00 && ie[off + 3] == 0x50 &&
+                      ie[off + 4] == 0xf2 && ie[off + 5] == 0x01;
+    if (!wpa1) {
+      const size_t element = 2u + elen;
+      if (out + element > room) {
+        if (room > out) memcpy(dst + out, ie + off, room - out);
+        return static_cast<uint16_t>(room);
+      }
+      memcpy(dst + out, ie + off, element);
+      out += element;
+    }
+    off += 2u + elen;
+  }
+  if (off < len) {
+    // Preserve the old copy for a malformed trailing element.
+    const size_t rest = len - off < room - out ? len - off : room - out;
+    if (rest) memcpy(dst + out, ie + off, rest);
+    out += rest;
+  }
+  return static_cast<uint16_t>(out);
+}
 void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
   r.beacon_interval = b.beacon_int; r.capability = b.caps; memcpy(r.bssid, b.bssid, 6); r.ssid_length = b.ssid_len; memcpy(r.ssid, b.ssid, 32);
@@ -559,8 +603,7 @@ void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
   r.age_ms = b.age_ms;
   r.timestamp = now_ns > age_ns ? now_ns - age_ns : 0;
   const uint32_t room = requestBytes > 0x8cu ? (requestBytes - 0x8cu < sizeof r.elements ? requestBytes - 0x8cu : static_cast<uint32_t>(sizeof r.elements)) : 0u;
-  r.elements_length = b.ie_len > room ? static_cast<uint16_t>(room) : static_cast<uint16_t>(b.ie_len);
-  if (r.elements_length) memcpy(r.elements, b.ie, r.elements_length);
+  r.elements_length = scan_elements(b, r.elements, room);
   r.rate_count = 0;
 }
 int copy_out(const apple80211req &rq, const void *src, size_t size) {

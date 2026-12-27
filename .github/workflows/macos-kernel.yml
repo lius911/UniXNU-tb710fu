@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-macos-cloud
+  group: tb710fu-macos-cloud-fast
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -70,7 +70,14 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          # Use the runner image's preinstalled Homebrew LLVM 20 rather than
+          # compiling LLVM from source on the Intel macOS 26 image.  The
+          # archiver bundles hard-code /usr/local/opt/llvm/bin/llvm-objcopy.
+          LLVM20="$(brew --prefix llvm@20)"
+          test -x "$LLVM20/bin/llvm-objcopy"
+          echo "$LLVM20/bin" >> "$GITHUB_PATH"
+          ln -sfn "$LLVM20" /usr/local/opt/llvm
+          brew install mtools dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"

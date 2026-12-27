@@ -5,6 +5,11 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
+#endif
 #include "config.h"
 #include "wpa_supplicant_i.h"
 #include "ctrl_iface.h"
@@ -66,10 +71,27 @@ static const void *sym_value(void *handle, const char *name)
   return address ? *(const void *const *)address : NULL;
 }
 
+/* Framework function pointers are authenticated at the call site when the
+ * arm64e build enables pointer authentication.  Strip any signature already
+ * present on the dlsym() result, then sign it with the plain C function
+ * pointer key and modifier used by those call sites. */
+static void *sym_function_address(void *address)
+{
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+  return ptrauth_sign_unauthenticated(
+      ptrauth_strip(address, ptrauth_key_function_pointer),
+      ptrauth_key_function_pointer, 0);
+#endif
+#endif
+  return address;
+}
+
 static int sym_function(void *handle, const char *name, void *target, size_t size)
 {
-  const void *address = dlsym(handle, name);
+  void *address = dlsym(handle, name);
   if (!address || size != sizeof(address)) return -1;
+  address = sym_function_address(address);
   memcpy(target, &address, size);
   return 0;
 }
