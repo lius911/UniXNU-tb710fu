@@ -5,8 +5,16 @@
 #include "common/ieee802_11_defs.h"
 #include "common/wpa_common.h"
 #include "driver.h"
+#include "wpa_supplicant_i.h"
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
+
+struct sheng_survey {
+  unsigned mhz;
+  u8 peer[ETH_ALEN];
+  int sent;
+  const union wpa_event_data *completion;
+};
 
 struct sheng_driver {
   void *context;
@@ -18,7 +26,53 @@ struct sheng_driver {
   unsigned references;
   unsigned join_frequency;
   int closing, failed, drain_scheduled, initial_autoselect;
+  int wait_for_scan, retry_autoselect;
+  struct sheng_survey survey;
+  const struct sheng_survey *completing;
 };
+
+/* An Apple80211 channel subset that omitted the connected AP cannot
+ * establish that it disappeared. Keep the exception local to this result. */
+static int sheng_other_channels(const int *freqs, unsigned mhz)
+{
+  if (!mhz || !freqs || !*freqs) return 0;
+  for (; *freqs; freqs++)
+    if (*freqs <= 0 || (unsigned)*freqs == mhz) return 0;
+  return 1;
+}
+static int sheng_same_link(const struct sheng_driver *driver, const struct sheng_survey *survey)
+{
+  const struct wpa_supplicant *w = driver->context;
+  return survey->mhz && w->assoc_freq == survey->mhz &&
+         w->wpa_state == WPA_COMPLETED && !w->reassociate && !w->disconnected &&
+         !os_memcmp(w->bssid, survey->peer, ETH_ALEN);
+}
+static void sheng_survey_request(struct sheng_driver *driver)
+{
+  const struct wpa_supplicant *w = driver->context;
+  os_memset(&driver->survey, 0, sizeof(driver->survey));
+  if (w->scan_req != MANUAL_SCAN_REQ || w->wpa_state != WPA_COMPLETED ||
+      w->disconnected || w->reassociate || is_zero_ether_addr(w->bssid) ||
+      !sheng_other_channels(w->manual_scan_freqs, w->assoc_freq)) return;
+  driver->survey.mhz = w->assoc_freq;
+  os_memcpy(driver->survey.peer, w->bssid, ETH_ALEN);
+}
+static void sheng_survey_sent(struct sheng_driver *driver, const int *freqs)
+{
+  const struct wpa_supplicant *w = driver->context;
+  if (!sheng_same_link(driver, &driver->survey) || w->last_scan_req != MANUAL_SCAN_REQ ||
+      !sheng_other_channels(freqs, driver->survey.mhz))
+    driver->survey.mhz = 0;
+  driver->survey.sent = driver->survey.mhz != 0;
+}
+int nw_sheng_survey_only(void *priv, const union wpa_event_data *data)
+{
+  const struct sheng_driver *driver = priv;
+  const struct wpa_supplicant *w = driver->context;
+  return data && driver->completing && data == driver->completing->completion &&
+         !data->scan_info.aborted && w->last_scan_req == MANUAL_SCAN_REQ &&
+         w->own_scan_running && sheng_same_link(driver, driver->completing);
+}
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
 void nw_sheng_wireless_event(void *context, const struct nw_control_view *view);
@@ -37,6 +91,7 @@ static void sheng_schedule(struct sheng_driver *driver)
   else
     eloop_terminate();
 }
+
 static int sheng_rpc(struct sheng_driver *driver,
                      struct nw_control_builder *request,
                      struct nw_control_view *reply)
@@ -108,6 +163,8 @@ static int sheng_get_capa(void *priv, struct wpa_driver_capa *capability)
 static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
 {
   struct sheng_driver *driver = priv;
+  struct sheng_survey request = driver->survey;
+  os_memset(&driver->survey, 0, sizeof(driver->survey));
   u8 bytes[8192], ssids[WPAS_MAX_SCAN_SSIDS * 33], frequencies[256 * 4];
   struct nw_control_builder b; struct nw_control_view reply;
   size_t count = 0;
@@ -137,7 +194,12 @@ static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
     return sheng_invalid(&b);
-  return sheng_rpc(driver, &b, &reply);
+  int result = sheng_rpc(driver, &b, &reply);
+  if (!result && !request.sent && request.mhz) {
+    driver->survey = request;
+    sheng_survey_sent(driver, parameters->freqs);
+  }
+  return result;
 }
 static struct wpa_scan_results *sheng_scan_results(void *priv)
 {
@@ -366,9 +428,12 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
                  operation == NW_CONTROL_POWER_REQUEST || operation == NW_CONTROL_SCAN_REQUEST;
   if (frontend) {
     if (view->header.generation < driver->generation) return;
+    if (view->header.generation != driver->generation || operation != NW_CONTROL_SCAN_REQUEST)
+      driver->survey.mhz = 0;
     driver->generation = view->header.generation;
     nw_control_client_generation(driver->client, driver->generation);
     if (operation != NW_CONTROL_SCAN_REQUEST) {
+      driver->wait_for_scan = driver->retry_autoselect = 0;
       driver->join_frequency = 0;
       driver->initial_autoselect = 0;
     }
@@ -376,10 +441,13 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
     }
-    nw_supplicant_request(driver->context, view);
+    if (!nw_supplicant_request(driver->context, view) && operation == NW_CONTROL_SCAN_REQUEST)
+      sheng_survey_request(driver);
     return;
   }
   if (view->header.generation != driver->generation) return;
+  if (operation == NW_CONTROL_ASSOC_RESULT || operation == NW_CONTROL_DISCONNECTED)
+    driver->survey.mhz = 0;
   union wpa_event_data event;
   os_memset(&event, 0, sizeof(event));
   size_t length = 0;
@@ -387,12 +455,27 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
   const u8 *bssid = sheng_span(view, NW_CONTROL_ATTR_BSSID, ETH_ALEN);
   switch (operation) {
   case NW_CONTROL_WIRELESS_EVENT:
-    nw_sheng_wireless_event(driver->context, view); break;
+    nw_sheng_wireless_event(driver->context, view);
+    if (!driver->closing && !sheng_same_link(driver, &driver->survey)) driver->survey.mhz = 0;
+    break;
   case NW_CONTROL_SCAN_STARTED:
     wpa_supplicant_event(driver->context, EVENT_SCAN_STARTED, NULL); break;
-  case NW_CONTROL_SCAN_DONE:
+  case NW_CONTROL_SCAN_DONE: {
     event.scan_info.aborted = view->header.status != NW_CONTROL_OK;
-    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
+    struct sheng_survey finished = driver->survey;
+    if (finished.sent) {
+      os_memset(&driver->survey, 0, sizeof(driver->survey));
+      finished.completion = &event;
+      driver->completing = &finished;
+    }
+    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event);
+    driver->completing = NULL;
+    if (driver->wait_for_scan && view->header.status == NW_CONTROL_OK) {
+      driver->wait_for_scan = 0;
+      driver->retry_autoselect = 1;
+    }
+    break;
+  }
   case NW_CONTROL_AUTH_FRAME:
     if (!frame || length < 30) break;
     os_memcpy(event.auth.peer, frame + 10, ETH_ALEN);
@@ -470,6 +553,11 @@ static void sheng_drain(void *context, void *unused)
        * queued power or connection events have had first chance to act. */
       if (driver->initial_autoselect) {
         driver->initial_autoselect = 0;
+        driver->wait_for_scan = nw_supplicant_autoselect(driver->context) == NW_POLICY_PENDING;
+      } else if (driver->retry_autoselect) {
+        /* One boot lookup after an independently requested scan. Defer it
+         * until any queued join, disconnect or power change has taken priority. */
+        driver->retry_autoselect = 0;
         nw_supplicant_autoselect(driver->context);
       }
       break;
@@ -478,7 +566,7 @@ static void sheng_drain(void *context, void *unused)
     nw_control_packet_free(packet);
   }
   if (!driver->closing && !driver->failed &&
-      (driver->initial_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
+      (driver->initial_autoselect || driver->retry_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
   sheng_release(driver);
 }
 static void sheng_read(int fd, void *context, void *unused)

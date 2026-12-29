@@ -25,6 +25,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "Tb710fuPenDock.h"
 
 extern "C" {
 #include "GeniI2c.h"
@@ -251,6 +252,10 @@ bool bb_read_byte(const I2cBus &b, uint8_t &out, bool sendAck)
     out = val;
     return true;
 }
+
+#include "Tb710fuPenDockIo.h"
+uint32_t gPenDockState;
+uint64_t gPenHallSample;
 
 bool bb_xfer(I2cBus &b, uint8_t addr7, uint8_t reg, uint8_t &value, bool write)
 {
@@ -811,6 +816,55 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
 }
 
 } /* namespace */
+
+extern "C" void tb710fu_pen_dock_init(void)
+{
+    // Called once, after the shared VDDIO vote and PM registration. Publish
+    // the lock last so neither the poller nor sleep can see a partial map.
+    IOLock *lock = IOLockAlloc();
+    if (!lock) return;
+    if (!gDockIo.setup()) { IOLockFree(lock); return; }
+    __atomic_store_n(&gDockLock, lock, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_pen_dock_poll(uint64_t now_ms)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gDock.tick(gDockIo, now_ms, tb710fu_pen_get() != 0,
+               !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off());
+    __atomic_store_n(&gPenHallSample, gDock.hallSample(now_ms), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenDockState, gDock.activity(), __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+}
+
+extern "C" int tb710fu_pen_hall_status(uint64_t now_ms, int *age_ms)
+{
+    return Tb710fuPenDock::hallStatus(__atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE), now_ms, age_ms);
+}
+
+extern "C" uint32_t tb710fu_pen_dock_state(void)
+{
+    return __atomic_load_n(&gPenDockState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb710fu_pen_dock_off(void)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gDock.tick(gDockIo, 0, false, !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gPenHallSample, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenDockState, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+}
+
+extern "C" void tb710fu_pen_dock_suspend(int sleeping)
+{
+    __atomic_store_n(&gDockSleeping, sleeping != 0, __ATOMIC_RELEASE);
+    if (sleeping) tb710fu_pen_dock_off();
+}
 
 extern "C" void tb710fu_backlight_init(void)
 {

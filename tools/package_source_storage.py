@@ -174,19 +174,24 @@ def fixed_file(repository, revision, name):
     return sha(expected)
 
 
-def pinned_tools(framework):
-    records = {}
-    for name in ('scripts/unixnu/devicetree.py', 'scripts/unixnu/util.py',
-                 f'profiles/os/{LOCK["os_profile"]}/profile.toml'):
-        records[name] = fixed_file(framework, LOCK['unixnu']['commit'], name)
-    loader = framework / 'drivers/DarwinBoot'
-    for name in ('DarwinBootPkg/Driver/DarwinBoot.c', 'Test/test-kernel-parser.py'):
-        records['DarwinBoot/' + name] = fixed_file(loader, LOCK['darwin_boot']['commit'], name)
+def pinned_devicetree(framework):
+    records = {name: fixed_file(framework, LOCK['unixnu']['commit'], name)
+               for name in ('scripts/unixnu/devicetree.py', 'scripts/unixnu/util.py')}
     sys.path.insert(0, str(framework / 'scripts'))
     module = importlib.import_module('unixnu.devicetree')
     require(Path(module.__file__).resolve() == (framework / 'scripts/unixnu/devicetree.py').resolve(),
             'An unrelated unixnu.devicetree module was already loaded')
-    profile = tomllib.loads((framework / f'profiles/os/{LOCK["os_profile"]}/profile.toml').read_text())
+    return module, records
+
+
+def pinned_tools(framework):
+    module, records = pinned_devicetree(framework)
+    profile_path = f'profiles/os/{LOCK["os_profile"]}/profile.toml'
+    records[profile_path] = fixed_file(framework, LOCK['unixnu']['commit'], profile_path)
+    loader = framework / 'drivers/DarwinBoot'
+    for name in ('DarwinBootPkg/Driver/DarwinBoot.c', 'Test/test-kernel-parser.py'):
+        records['DarwinBoot/' + name] = fixed_file(loader, LOCK['darwin_boot']['commit'], name)
+    profile = tomllib.loads((framework / profile_path).read_text())
     return module.node, profile, loader / 'Test/test-kernel-parser.py', records
 
 
@@ -481,6 +486,64 @@ def unique_child(node, name):
     return matches[0]
 
 
+CPU_LAYOUTS = ((0, 0x200, 0x400, 0x500, 0x600, 0x700),
+               (0, 0x300, 0x400, 0x500, 0x600, 0x700))
+
+
+def check_cpu_layout(mpidrs, source):
+    require(mpidrs in CPU_LAYOUTS,
+            f'Unknown TB710FU six-core layout in {source}: {[hex(cpu) for cpu in mpidrs]}')
+
+
+def device_cpu_mpidrs(fdt, devicetree):
+    """Read the target's firmware-selected CPUs, excluding cpu-map and idle states."""
+    try:
+        root = devicetree.read_fdt(fdt)
+        buses = [entry for entry in root.children if entry.name == 'cpus']
+        require(len(buses) == 1, 'Require one /cpus node in the target device FDT')
+        enabled = []
+        for entry in buses[0].children:
+            if entry.strings('device_type') != ['cpu'] or not entry.enabled():
+                continue
+            regs = devicetree.registers(entry)
+            require(len(regs) == 1, f'Expected one CPU affinity for /cpus/{entry.name}')
+            enabled.append(regs[0][0])
+    except devicetree.Error as error:
+        raise ValueError(f'Invalid CPU device FDT: {error}') from error
+    # Both known boards number logical CPUs in ascending affinity order.
+    # Keep duplicates visible and never infer the layout from storage capacity.
+    mpidrs = tuple(sorted(enabled))
+    check_cpu_layout(mpidrs, 'target device FDT')
+    return mpidrs
+
+
+def encode_adt(node, serializer):
+    names = [key for key, _ in node[0]]
+    require(len(names) == len(set(names)), 'Duplicate ADT property')
+    return serializer(name_of(node), [(k, v) for k, v in node[0] if k != 'name'],
+                      [encode_adt(c, serializer) for c in node[1]])
+
+
+def project_device_cpus(data, fdt, devicetree):
+    target = device_cpu_mpidrs(fdt, devicetree)
+    tree = read_nodes(data)
+    cpus = unique_child(tree, 'cpus')[1]
+    require([name_of(cpu) for cpu in cpus] == [f'cpu{i}' for i in range(len(target))],
+            'Expected ADT /cpus/cpu0 through cpu5 in logical order')
+    require(encode_adt(tree, devicetree.node) == data, 'CPU projection requires a byte-exact ADT roundtrip')
+    regs = [dict(cpu[0]).get('reg', b'') for cpu in cpus]
+    require(all(len(reg) == 4 for reg in regs), 'Expected one u32 reg per ADT CPU')
+    before = tuple(int.from_bytes(reg, 'little') for reg in regs)
+    check_cpu_layout(before, 'input ADT')
+    # The two layouts differ only in cpu1. Leave the boot CPU, cluster type,
+    # timebase and every other ADT property in place.
+    props = cpus[1][0]
+    props[props.index(('reg', regs[1]))] = ('reg', struct.pack('<I', target[1]))
+    output = encode_adt(tree, devicetree.node)
+    require(read_nodes(output) == tree, 'CPU projection failed ADT readback')
+    return output, {'source_sha256': sha(fdt), 'before_mpidrs': list(before), 'mpidrs': list(target)}
+
+
 def add_device_gic(data, fdt, devicetree):
     require(sha(data) == ROOT_ADT, 'GIC projection requires the reviewed RootPolicies ADT')
     require(sha(fdt) == GIC_DEVICE_FDT, 'GIC projection requires the reviewed TB710FU device FDT')
@@ -540,13 +603,7 @@ def unique_fdt_gic(source):
 def extend_adt(data, serializer, profile):
     require(sha(data) == BASE_ADT, 'ADT is not the reviewed correct-identity baseline')
     tree = read_nodes(data)
-
-    def encode(node):
-        names = [key for key, _ in node[0]]
-        require(len(names) == len(set(names)), 'Duplicate ADT property')
-        return serializer(name_of(node), [(k, v) for k, v in node[0] if k != 'name'], [encode(c) for c in node[1]])
-
-    require(encode(tree) == data, 'Pinned ADT serializer does not byte-roundtrip the baseline')
+    require(encode_adt(tree, serializer) == data, 'Pinned ADT serializer does not byte-roundtrip the baseline')
     chosen = unique_child(tree, 'chosen')
     props = dict(chosen[0])
     expected = profile['adt']['chosen']['string']
@@ -558,7 +615,7 @@ def extend_adt(data, serializer, profile):
     memory = unique_child(chosen, 'memory-map')
     require(all(key != 'RootPolicies' for key, _ in memory[0]), 'ADT already contains RootPolicies')
     memory[0].append(('RootPolicies', bytes(16)))
-    output = encode(tree)
+    output = encode_adt(tree, serializer)
     require(len(output) == len(data) + 52 and sha(output) == ROOT_ADT, 'Unexpected ADT extension bytes')
     checked = inspect_adt(output, profile['ipsw']['product'])
     require(not any(item['result'] == 'FAIL' for item in checked['findings']), 'Extended ADT identity verification failed')
@@ -755,8 +812,7 @@ def checked_inputs(manifest_path, expected):
     if supplied & DIAGNOSTIC_INPUTS:
         expected_inputs |= DIAGNOSTIC_INPUTS | CDC_INPUTS
         require('tb710fu-cdc' in arguments, 'Reporter derivative requires tb710fu-cdc=1')
-    if 'gic_device_fdt' in supplied:
-        expected_inputs = expected_inputs | {'gic_device_fdt'}
+    expected_inputs = expected_inputs | (supplied & {'gic_device_fdt', 'cpu_device_fdt'})
     # The Data seed is opt-in but must agree with the boot arguments: a seed with
     # the Sheng window closed would be carried and never used, and an open window
     # without a seed has no volume to publish.
@@ -898,6 +954,19 @@ def package(manifest_path, manifest_sha, output):
             adt_report['all_non_gic_properties_and_random_seed_preserved'] = True
             adt_report['only_change'] = ('update /arm-io/ranges and add /arm-io/intc' if rooted else
                                          'append zero16 RootPolicies, update /arm-io/ranges and add /arm-io/intc')
+        # Both baseline paths have passed their original hash checks here.
+        # The live CPU tree is independent of the pinned GIC reference.
+        if 'cpu_device_fdt' in paths:
+            cpu_fdt = paths['cpu_device_fdt'].read_bytes()
+            require(sha(cpu_fdt) == inputs['cpu_device_fdt']['sha256'], 'Input SHA-256 mismatch: cpu_device_fdt')
+            tree, cpu_report = project_device_cpus(tree, cpu_fdt, importlib.import_module('unixnu.devicetree'))
+            adt_report['cpu_projection'] = cpu_report
+            if cpu_report['mpidrs'] != cpu_report['before_mpidrs']:
+                adt_report.update(sha256=sha(tree), bytes=len(tree), identity=inspect_adt(tree, profile['ipsw']['product']))
+                adt_report.pop('all_original_properties_and_random_seed_preserved', None)
+                adt_report.pop('all_non_gic_properties_and_random_seed_preserved', None)
+                prior = '' if rooted and 'gic_device_fdt' not in paths else adt_report['only_change'] + ', '
+                adt_report['only_change'] = prior + 'update /cpus/cpu1/reg'
         options = {'id': lzma.FILTER_LZMA1, 'dict_size': 8 << 20, 'lc': 3, 'lp': 0, 'pb': 2, 'preset': 6}
         encoded = lzma.compress(kernel, format=lzma.FORMAT_ALONE, filters=[options])
         encoded = encoded[:5] + struct.pack('<Q', len(kernel)) + encoded[13:]

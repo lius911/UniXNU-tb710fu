@@ -41,6 +41,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "GopPanelPower.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
@@ -544,6 +545,7 @@ extern volatile uint64_t native_legacy_c2_stats[8];
 extern volatile uint32_t native_legacy_scan_return[3];
 extern volatile uint32_t native_legacy_frame_lag[8];
 extern volatile uint64_t native_legacy_pipe_stats[8];
+extern volatile uint32_t native_legacy_transform[9];
 extern volatile uint64_t native_legacy_fwait_stats[12];
 extern volatile uint64_t native_legacy_e1_stats[8];
 extern uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -601,6 +603,7 @@ TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
 TbDpuUbwcRegEntry gUbwcReg[kUbwcRegMax];
 uint64_t gUbwcRegClock = 0;
 volatile uint32_t gUbwcUnwrittenMask = 0u;
+volatile uint32_t gUbwcRegUnwrittenMask = 0u;
 int gUbwcMode = 2;              /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
 uint32_t gUbwcStaticCtrl = 0x40000000u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30) per Linux dpu_hw_sspp.c */
 bool gUbwcInitialized;
@@ -625,9 +628,56 @@ int ubwcCtrlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return 0;
 }
 
+int gPanelFit = 1;
+uint32_t gInsetRequests, gInsetX, gInsetY;
+
+int panelFitSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gPanelFit, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    // No surface identifiers, addresses or samples. The counters are independent:
+    // compare two snapshots within the same boot and ignore a wrapped counter.
+    char out[544];
+    const int size = snprintf(out, sizeof(out),
+        "mode=%d direct=%u ubwc=%llu linear=%llu rotated=%u partial=%u scaled=%u "
+        "cpu8=%u cpu16=%u gpu8=%u gpu16=%u handoffs=%u flags=%u sw=%u sh=%u dw=%u dh=%u "
+        "format_refused=%u mapfail=%u retired=%u missed8=%u "
+        "fit=%d inset_requests=%u inset_x=%u inset_y=%u",
+        __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED), native_legacy_formats[5],
+        (unsigned long long)__atomic_load_n(&gUbwcStats[5], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gUbwcStats[6], __ATOMIC_RELAXED),
+        native_legacy_transform[0], native_legacy_transform[1], native_legacy_transform[2],
+        native_legacy_formats[8], native_legacy_formats[9], native_legacy_formats[6], native_legacy_formats[7],
+        native_legacy_transform[3], native_legacy_transform[4], native_legacy_transform[5],
+        native_legacy_transform[6], native_legacy_transform[7], native_legacy_transform[8],
+        native_legacy_formats[3], native_legacy_direct[2], native_legacy_swapstat[11], native_legacy_direct[13],
+        __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED), __atomic_load_n(&gInsetRequests, __ATOMIC_RELAXED),
+        __atomic_load_n(&gInsetX, __ATOMIC_RELAXED), __atomic_load_n(&gInsetY, __ATOMIC_RELAXED));
+    if (size < 0 || size_t(size) >= sizeof(out)) return EOVERFLOW;
+    return SYSCTL_OUT(req, out, size_t(size) + 1);
+}
+
 /* Static linker-set registration avoids runtime sysctl_register_oid() writes
  * into the write-protected sysctl__hw_children node on XNU 26C5035r (which
  * panicked in pl322b with ESR 0x9600004f on far=sysctl__hw_children). */
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_fit,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, panelFitSysctl, "I",
+    "TB710FU internal desktop inset (0=honor inset, 1=use whole panel)");
+
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    nullptr, 0, panelDeliverySysctl, "A",
+    "TB710FU panel delivery, transform counters and last inset");
+
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, ubwcModeSysctl, "I",
@@ -866,6 +916,11 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
         }
         re.lastUsed = ++gUbwcRegClock;
         re.valid = true;
+        if (!re.gpuWritten) {
+            __atomic_fetch_or(&gUbwcRegUnwrittenMask, 1u << regIdx, __ATOMIC_RELEASE);
+        } else {
+            __atomic_fetch_and(&gUbwcRegUnwrittenMask, ~(1u << regIdx), __ATOMIC_RELEASE);
+        }
     }
     if (found < 0) {
         if (gUbwcLock) IOLockUnlock(gUbwcLock);
@@ -915,6 +970,18 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
     if (gUbwcLock) IOLockLock(gUbwcLock);
     int rc = -1;
     if (gUbwcSlots[found].valid && gUbwcSlots[found].linearFirstPa == linearFirstPa) {
+        bool regWritten = false;
+        uint32_t regFence = 0;
+        uint32_t regRing = 0;
+        for (unsigned i = 0; i < kUbwcRegMax; ++i) {
+            if (gUbwcReg[i].valid && gUbwcReg[i].linearFirstPa == linearFirstPa &&
+                gUbwcReg[i].compFirstPa == cFirst) {
+                regWritten = gUbwcReg[i].gpuWritten;
+                regFence = gUbwcReg[i].firstWriteFence;
+                regRing = gUbwcReg[i].firstWriteRing;
+                break;
+            }
+        }
         TbDpuUbwcSlot &dst = gUbwcSlots[found];
         dst.compFirstPa = cFirst;
         dst.compMidPa = cMid;
@@ -924,11 +991,15 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
         dst.pixelPitch = pixelPitch;
         dst.flagPitch = flagPitch;
         dst.totalBytes = totalBytes;
-        dst.firstWriteFence = 0;
-        dst.firstWriteRing = 0;
-        dst.gpuWritten = false;
+        dst.firstWriteFence = regFence;
+        dst.firstWriteRing = regRing;
+        dst.gpuWritten = regWritten;
         dst.paired = true;
-        __atomic_fetch_or(&gUbwcUnwrittenMask, 1u << unsigned(found), __ATOMIC_RELEASE);
+        if (!dst.gpuWritten) {
+            __atomic_fetch_or(&gUbwcUnwrittenMask, 1u << unsigned(found), __ATOMIC_RELEASE);
+        } else {
+            __atomic_fetch_and(&gUbwcUnwrittenMask, ~(1u << unsigned(found)), __ATOMIC_RELEASE);
+        }
         rc = 0;
     }
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
@@ -965,6 +1036,7 @@ extern "C" void tb710fu_dpu_unpair_ubwc_companion(uint64_t compFirstPa)
                 ++freeN;
             }
             gUbwcReg[i] = {};
+            __atomic_fetch_and(&gUbwcRegUnwrittenMask, ~(1u << i), __ATOMIC_RELEASE);
             ++cleared;
         }
     }
@@ -1091,6 +1163,7 @@ extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
                 ++freeN;
             }
             gUbwcReg[i] = {};
+            __atomic_fetch_and(&gUbwcRegUnwrittenMask, ~(1u << i), __ATOMIC_RELEASE);
             ++cleared;
         }
     }
@@ -1103,7 +1176,9 @@ extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
 
 extern "C" void tb710fu_dpu_ubwc_note_gpu_write(uint64_t compFirstPa, uint32_t fence, uint32_t ring)
 {
-    if (!compFirstPa || !fence || !__atomic_load_n(&gUbwcUnwrittenMask, __ATOMIC_ACQUIRE)) return;
+    if (!compFirstPa || !fence ||
+        (!__atomic_load_n(&gUbwcUnwrittenMask, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&gUbwcRegUnwrittenMask, __ATOMIC_ACQUIRE))) return;
     if (gUbwcLock) IOLockLock(gUbwcLock);
     for (unsigned i = 0; i < kUbwcSlots; ++i) {
         TbDpuUbwcSlot &s = gUbwcSlots[i];
@@ -1141,6 +1216,7 @@ extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned slot, uint64_t compFi
             for (unsigned i = 0; i < kUbwcRegMax; ++i) {
                 if (gUbwcReg[i].valid && gUbwcReg[i].compFirstPa == compFirstPa) {
                     gUbwcReg[i].gpuWritten = true;
+                    __atomic_fetch_and(&gUbwcRegUnwrittenMask, ~(1u << i), __ATOMIC_RELEASE);
                 }
             }
         }
@@ -1185,6 +1261,15 @@ extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned slot, uint32_t *compIova,
 {
     return tb710fu_dpu_ubwc_get_slot_impl(slot, false, compIova, pixelOffset, pixelPitch, flagPitch,
                                           compFirstPa, compMidPa, compLastPa);
+}
+
+// Eligibility checks include staging retries. Count them separately from flips.
+extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y)
+{
+    __atomic_store_n(&gInsetX, x, __ATOMIC_RELAXED);
+    __atomic_store_n(&gInsetY, y, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gInsetRequests, 1u, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED);
 }
 
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void)
@@ -2163,6 +2248,120 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     return ok ? 1u : 5u;
 }
 
+/* Dual-DSI HS short write (DT=0x05, 0-param DCS, e.g. 0x28 Display Off / 0x29 Display On).
+ * Reuses the exact verified SM8650 DSI DMA path from dsiSendRefreshDcsPair(). */
+static unsigned dsiSendShortDcsPair(uint8_t cmd)
+{
+    volatile uint32_t *dsi = dsiHostWindow();
+    if (!dsi) return 2u;
+    volatile uint32_t *dsi0 = dsi;
+    volatile uint32_t *dsi1 = dsi + (kDsiHostStride / 4u);
+    volatile uint8_t *buf = nullptr;
+    uint32_t pa = 0;
+    const unsigned bufRc = dsiCmdBuffer(&buf, &pa);
+    if (bufRc != 1u) return bufRc;
+
+    const uint32_t origCtrl0 = dsi0[0x0004u / 4u], origCtrl1 = dsi1[0x0004u / 4u];
+    const uint32_t origDma0 = dsi0[0x003cu / 4u], origDma1 = dsi1[0x003cu / 4u];
+    const uint32_t sched0 = dsi0[0x100u / 4u], sched1 = dsi1[0x100u / 4u];
+    const uint32_t origTrig0 = dsi0[0x0084u / 4u], origTrig1 = dsi1[0x0084u / 4u];
+    const uint32_t origIntr0 = dsi0[0x0110u / 4u], origIntr1 = dsi1[0x0110u / 4u];
+    const uint32_t origClk0 = dsi0[0x011cu / 4u], origClk1 = dsi1[0x011cu / 4u];
+
+    dsi0[0x011cu / 4u] = origClk0 | 0x23fu;
+    dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
+    dsi0[0x0004u / 4u] = origCtrl0 | 7u;
+    dsi1[0x0004u / 4u] = origCtrl1 | 7u;
+    dsi0[0x003cu / 4u] = 0x90000000u; /* BROADCAST_EN | EMBEDDED_MODE | HS */
+    dsi1[0x003cu / 4u] = 0x90000000u;
+    dsi1[0x100u / 4u] = (sched1 & ~0xffffu) | 0x10000001u;
+    dsi0[0x100u / 4u] = (sched0 & ~0xffffu) | 0x10000001u;
+    dsi0[0x0084u / 4u] = 4u;
+    dsi1[0x0084u / 4u] = 4u;
+    dsi0[0x0110u / 4u] = origIntr0 | 3u;
+    dsi1[0x0110u / 4u] = origIntr1 | 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
+    w[0] = 0xc0050000u | static_cast<uint32_t>(cmd);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    dsi1[0x0110u / 4u] = 3u;
+    dsi0[0x0110u / 4u] = 3u;
+    volatile uint32_t *const hosts[2] = {dsi1, dsi0};
+    for (unsigned h = 0; h < 2u; ++h) {
+        hosts[h][0x0048u / 4u] = pa;
+        hosts[h][0x004cu / 4u] = 4u;
+        hosts[h][0x01ccu / 4u] |= 0x07u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        hosts[h][0x0090u / 4u] = 1u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    bool ok = false;
+    for (unsigned i = 0; i < 5000u; ++i) {
+        if ((dsi0[0x0110u / 4u] & 1u) != 0u) {
+            dsi0[0x0110u / 4u] = 3u;
+            dsi1[0x0110u / 4u] = 3u;
+            ok = true;
+            break;
+        }
+        IODelay(10);
+    }
+
+    dsi0[0x0110u / 4u] = (origIntr0 & ~3u) | 1u;
+    dsi1[0x0110u / 4u] = (origIntr1 & ~3u) | 1u;
+    dsi0[0x003cu / 4u] = origDma0;
+    dsi1[0x003cu / 4u] = origDma1;
+    dsi0[0x100u / 4u] = sched0;
+    dsi1[0x100u / 4u] = sched1;
+    dsi0[0x0084u / 4u] = origTrig0;
+    dsi1[0x0084u / 4u] = origTrig1;
+    dsi0[0x0004u / 4u] = origCtrl0;
+    dsi1[0x0004u / 4u] = origCtrl1;
+    dsi0[0x011cu / 4u] = origClk0;
+    dsi1[0x011cu / 4u] = origClk1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return ok ? 1u : 5u;
+}
+
+// Boot, control requests and both power callbacks share one DSI DMA buffer,
+// one pair of host register sets and the vblank interrupt mask.
+static Tb710fuPanelPower gPanelPower = {};
+
+static IOLock *tb710fuPanelLock()
+{
+    static IOLock *shared;
+    IOLock *lock = __atomic_load_n(&shared, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (__atomic_compare_exchange_n(&shared, &lock, created, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return created;
+    IOLockFree(created);
+    return lock;
+}
+
+extern "C" void tb710fu_gop_sleep_suspend(void)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.suspend(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
+}
+
+extern "C" void tb710fu_gop_sleep_resume(void)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
+}
+
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
  * dsi_display_get_dfps_timing + dsi_bridge_pre_enable): keeps the 120 Hz PLL
  * (1.198 GHz) and vtotal=2260 (VFP=26) untouched for zero-flash switching and
@@ -2298,11 +2497,10 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
 
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
-    /* Both DSI hosts and the command buffer are shared by boot and CDC. */
-    static bool switching;
-    if (__atomic_test_and_set(&switching, __ATOMIC_ACQUIRE)) return -6;
-    const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
-    __atomic_clear(&switching, __ATOMIC_RELEASE);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock || !IOLockTryLock(lock)) return -6;
+    const int rc = gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
+    IOLockUnlock(lock);
     return rc;
 }
 

@@ -337,11 +337,19 @@ void dev_sw_netstats_tx_add(struct net_device *dev, unsigned packets, unsigned b
   __atomic_fetch_add(&dev->stats.tx_packets, packets, __ATOMIC_RELAXED);
   __atomic_fetch_add(&dev->stats.tx_bytes, bytes, __ATOMIC_RELAXED);
 }
-int netif_receive_skb(struct sk_buff *skb) {
+static int deliver_skb(struct sk_buff *skb) {
   struct net_device *dev = skb->dev;
   if (dev && dev->input) return dev->input(dev, skb);
   if (dev) __atomic_fetch_add(&dev->stats.rx_dropped, 1, __ATOMIC_RELAXED);
   kfree_skb(skb); return -ENODEV;
+}
+int netif_receive_skb(struct sk_buff *skb) {
+  /* The input callback consumes skb. A standalone frame has no list tail
+   * to submit the board's pending mbufs, so finish its batch here. */
+  struct net_device *dev = skb->dev;
+  int result = deliver_skb(skb);
+  if (!result && dev->input_flush) dev->input_flush(dev);
+  return result;
 }
 int netif_rx(struct sk_buff *skb) { return netif_receive_skb(skb); }
 struct sk_buff *skb_gso_segment(struct sk_buff *skb, netdev_features_t features) {
@@ -355,7 +363,7 @@ void netif_receive_skb_list(struct list_head *list) {
     struct net_device *dev = skb->dev;
     if (last && last != dev && last->input_flush) last->input_flush(last);
     last = dev;
-    skb_list_del_init(skb); netif_receive_skb(skb);
+    skb_list_del_init(skb); deliver_skb(skb);
   }
   if (last && last->input_flush) last->input_flush(last);
 }

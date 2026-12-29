@@ -131,8 +131,6 @@ size_mib = 86
 # Canonical macOS 27.3 Desktop boot-args (single source of truth; tools/tb710fu_bootargs.py
 # reads this list so packaging never drops battery, GPU DVFS, 60 Hz vsync, touch, or panic guards).
 kernel_args = [
-  "serial=3",
-  "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
@@ -213,6 +211,10 @@ product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 partially-occluded-display = 0
 
 [payload.adt]
+# Data uses a packed seed with persistent UFS storage (data-persist=2).
+# Keep the seed mapping but omit /chosen/ephemeral-storage on macOS.
+packed_data_ramdisk = true
+persistent_data = true
 chip_id = "0x6050"
 owned_memory_size = "0x280000000"
 owned_memory_excluded_ranges = 64

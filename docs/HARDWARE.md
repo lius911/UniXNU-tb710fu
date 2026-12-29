@@ -79,7 +79,7 @@ For later measurements on the same board, see [progt peripheral evidence](PROGT_
 
 | Area | Same-device source facts or prior observations | Clean-project limit |
 | --- | --- | --- |
-| CPU | The pinned DTSI disables physical CPU affinities `0x100` and `0x200`; enabled references are `0x000,0x300,0x400,0x500,0x600,0x700` | Confirm from the selected stock DT; Linux logical CPU indices are not MPIDRs |
+| CPU | The reference DTSI disables `0x100` and `0x200`. A second TB710FU reports `fail` for `0x100` and `0x300`. | Use the [target's live CPU layout](#target-cpu-layout) to select the MPIDR for logical CPU 1. |
 | CPU features | Prior Linux EL0 feature strings include `paca` and `pacg` | Per-core EL1 PAC register access and instruction behavior remain unqualified |
 | Interrupts | GICD `0x17100000/0x10000`, GICR `0x17180000/0x200000`, reference stride `0x40000`; reference PSCI method `smc` | Confirm GICR affinity, PSCI ownership, timer frequency and IPI behavior on this firmware |
 | Memory | Mainline reserved ranges and the previous UEFI memory table are available as sources | Actual DDR banks and loader-owned ranges require qualified stock/live firmware input |
@@ -92,6 +92,29 @@ For later measurements on the same board, see [progt peripheral evidence](PROGT_
 | Audio | WCD9395 and four AW88461 amplifiers with ADSP routing in the board DTS | No native DSP boot, audio ABI or playback/capture result |
 | Power | Board PMIC/regulator and GPIO descriptions are available in the reference | No native clock, CPU power, suspend/resume or battery qualification |
 | Cellular | No clean-project modem/SIM inventory has been established | Do not infer a usable modem from generic shared-SoC reserved nodes |
+
+### Target CPU layout
+
+The two observed six-core layouts share MPIDRs `0x000, 0x400, 0x500, 0x600, 0x700`
+for logical CPUs 0 and 2–5. CPU 1 uses either `0x200` or `0x300`. Selecting the
+wrong affinity can cause `cpu 1 failed to boot for the first time`. Storage
+capacity does not identify the layout. Raw DTBs in stock vendor_boot can list
+all eight slots before firmware marks unavailable cores.
+
+For a newly generated or retained ADT, use a binary copy of the target's
+`/sys/firmware/fdt` captured under Linux or recovery and a pinned UniXNU checkout.
+
+```sh
+python3 tools/adt_cpu_affinity.py --framework "$UNIXNU" --adt kernel.macho.adt --cpu-device-fdt live.dtb --out target.adt
+```
+
+Alternatively, add `files.cpu_device_fdt` with the usual `path` and `sha256` fields
+to the `package_source_storage.py` input manifest. Recompute the manifest digest.
+The packager applies the layout after baseline and optional GIC projection,
+records the original and selected MPIDRs in `adt.cpu_projection`, and changes
+only `/cpus/cpu1/reg` for this step. It rejects unknown layouts when this input
+is supplied. Omitting it keeps the existing ADT layout. The pinned
+`gic_device_fdt` is independent of the target CPU input.
 
 Clock, regulator and reset sequences are review inputs. Linux DRM, ath12k and
 ASoC implementations cannot be linked into XNU as native drivers without the

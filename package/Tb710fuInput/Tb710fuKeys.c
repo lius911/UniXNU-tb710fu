@@ -45,8 +45,8 @@ int tb710fu_keys_sample(const struct tb710fu_spmi *spmi, const struct tb710fu_ke
     if (keys->have_gpio) {
         result = tb710fu_spmi_read8(spmi, keys->gpio_apid, TB710FU_PM_GPIO_RT_STS, &value);
         if (result != 0) {
-            *pressed = 0u;
-            return result;
+            *pressed |= TB710FU_KEY_VOLUP_UNAVAILABLE;
+            return 0;
         }
         /* active-low pad: a cleared status bit is a pressed key */
         if ((value & TB710FU_PM_GPIO_RT_STS_LOW) == 0u) *pressed |= TB710FU_KEY_SAMPLE_VOLUME_UP;
@@ -67,14 +67,20 @@ uint8_t tb710fu_key_filter_step(struct tb710fu_key_filter *filter, uint8_t sampl
     unsigned i;
 
     if (!filter) return 0u;
-    if (sample == filter->last) {
-        const uint8_t fresh = (uint8_t)(sample & ~filter->stable);
+    /* A failed GPIO read breaks only volume-up's two-sample run. Both
+     * samples must be valid before it can change state or repeat. */
+    const uint8_t valid = ((sample | filter->last) & TB710FU_KEY_VOLUP_UNAVAILABLE)
+        ? TB710FU_KEY_SAMPLE_POWER | TB710FU_KEY_SAMPLE_VOLUME_DOWN
+        : TB710FU_KEY_SAMPLE_POWER | TB710FU_KEY_SAMPLE_VOLUME_DOWN | TB710FU_KEY_SAMPLE_VOLUME_UP;
+    if (((sample ^ filter->last) & valid) == 0u) {
+        const uint8_t fresh = (uint8_t)(sample & valid & ~filter->stable);
 
-        filter->stable = sample;
+        filter->stable = (uint8_t)((filter->stable & ~valid) | (sample & valid));
         out = fresh;
         for (i = 0u; i < TB710FU_KEY_SAMPLE_COUNT; ++i) {
             const uint8_t bit = (uint8_t)(1u << i);
 
+            if (!(valid & bit)) continue;
             if ((sample & bit) == 0u || (fresh & bit) != 0u) {
                 filter->held[i] = 0u;
                 filter->repeat[i] = 0u;

@@ -30,6 +30,8 @@ for line in ["tests/mainline_runtime_test.c", *(root / "tools/sources.txt").read
     if tree in ("ath12k", "mhi", "qmi"): continue
     source = root / "out" / tree / name if tree in ("mac80211", "cfg80211", "crypto") else root / "out" / name if tree == "generated" else root / name
     extra = []
+    if tree == "cfg80211" and name == "scan.c":
+        extra += ["-include", str(root / "tests/cfg80211_scan_host.h")]
     if tree in ("mac80211", "cfg80211"): extra += ["-I", str(root / "out" / tree)]
     if tree == "crypto" or name == "src/nw_crypto_mac80211.c": extra += ["-I", str(root / "shim/crypto"), "-I", str(root / "out/crypto")]
     if name in ("src/nw_fils.c", "src/nw_crypto_mac80211.c"): extra += ["-I", str(root / "out/mac80211")]
@@ -64,4 +66,5 @@ if result.returncode: raise SystemExit(result.returncode)
 (out / "report.json").write_text(json.dumps({"passed": True, "original_core": True, "radio_simulated": True,
     "hardware_verified": False, "output": result.stdout, "sanitizers": ["address", "undefined"],
     "source_sha256": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in [root / 'src/nw_mainline.c', *[source for source, _, _ in jobs]]}}, indent=2) + "\n")
+        for p in [root / 'src/nw_mainline.c', root / 'tests/cfg80211_scan_host.h',
+                  *[source for source, _, _ in jobs]]}}, indent=2) + "\n")

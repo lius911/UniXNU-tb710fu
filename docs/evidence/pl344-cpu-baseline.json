@@ -1,0 +1,32 @@
+{
+  "recorded_at": "2026-12-26T14:58:00+08:00",
+  "branch": "dev",
+  "device_commit": "c19f005",
+  "kernel_config": "DEVELOPMENT_ARM64_BCM2837",
+  "hw_ncpu": 6,
+  "hw_memsize_usable": 7668350976,
+  "power_source": "AC Power (screen ON)",
+  "metrics": {
+    "bench_suite_cpu_1t_miters": 184.54,
+    "bench_suite_cpu_1t_sec": 1.6256,
+    "bench_suite_cpu_6t_miters": 959.74,
+    "bench_suite_cpu_6t_sec": 1.8755,
+    "clock_1t_ui_ghz": 2.870,
+    "clock_1t_in_ghz": 2.864,
+    "clock_1t_df_ghz": 2.889,
+    "py_1t_loop_5m_sec": 0.912,
+    "py_sha256_1g_gbps": 1.94,
+    "getppid_ns": 671.5,
+    "mem_bw_read_64m_gbps": 37.18,
+    "mem_bw_copy_64m_gbps": 27.01,
+    "mem_lat_16k_ns": 1.36,
+    "mem_lat_512k_ns": 2.87,
+    "mem_lat_2m_ns": 5.65,
+    "mem_lat_8m_ns": 8.41,
+    "mem_lat_16m_ns": 84.32,
+    "mem_lat_64m_ns": 130.10,
+    "io_seq_read_256m_mbps": 1675.3,
+    "io_seq_write_256m_mbps": 1438.9,
+    "io_rand4k_read_qd1_iops": 15607
+  }
+}

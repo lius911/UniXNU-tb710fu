@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase M3: Compact Clear Liquid Glass Menu Bar Popover (<= 295 pt, zero scroll in landscape)
-// and shared demand-driven OPDTelemetryStore (0 Hz polling when closed).
+// and shared demand-driven OPDTelemetryStore.
 
 import AppKit
 import Combine
@@ -24,8 +24,29 @@ extension OPDCoreTelemetrySample {
     }
 
     var usbInputText: String {
-        guard usbInputPowerValid else { return "USB 输入 —" }
+        if usbBelowBattery { return "USB 与电池读数不一致" }
+        guard usbInputPowerValid else {
+            if usbOnline && vbusMv > 0 { return String(format: "USB %.2f V · 电流未知", Double(vbusMv) / 1000) }
+            return "USB 输入 —"
+        }
         return String(format: "USB 输入 %.2f W", Double(vbusMv) * Double(ibusMa) / 1_000_000)
+    }
+
+    var tbContractText: String {
+        guard tbContractValid else { return tbUsbType }
+        return String(format: "%@ · 请求 %.2f V × %.2f A（%.1f W）", tbUsbType,
+                      Double(tbRequestMv) / 1000, Double(tbRequestMa) / 1000, Double(tbRequestMw) / 1000)
+    }
+
+    var tbProcessorText: String {
+        let cpu = String(format: "CPU %.0f%%", cpuTotalUsage * 100)
+        let gpu = gpuUp ? "GPU \(gpuBusyPct)%" : "GPU —"
+        return "\(cpu) · \(gpu)"
+    }
+
+    var tbTemperatureText: String {
+        guard tbBatTempValid else { return "电池温度 —" }
+        return String(format: "电池 %.1f°C", batTempC)
     }
 
     var batteryDetailText: String {
@@ -65,6 +86,30 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var torch = false
     @Published var doubleTap = false
     @Published var pen = false
+    @Published private(set) var penStatus = TBPenStatus()
+    @Published var penNotices = UserDefaults.standard.object(forKey: "TB.penNotices") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(penNotices, forKey: "TB.penNotices")
+            resetPenNotices()
+        }
+    }
+    @Published var readPenBattery = UserDefaults.standard.bool(forKey: "TB.readPenBattery") {
+        didSet {
+            UserDefaults.standard.set(readPenBattery, forKey: "TB.readPenBattery")
+            if readPenBattery && penStarted && desktopSuspensions.isEmpty { TBPenBattery.shared.start() }
+            else {
+                TBPenBattery.shared.stop()
+                onPenNotice?(nil)
+            }
+        }
+    }
+    var onPenNotice: ((OPDHUDContent?) -> Void)?
+    private var penNotice = TBPenNotice()
+    private var penNVT = TBPenNVT()
+    private var penTimer: Timer?
+    private var penStarted = false
+    private var desktopSuspensions = Set<String>()
+    private var penSubscriptions = Set<AnyCancellable>()
     @Published var alsEnable: Bool = false
     @Published var chargeLimitOn: Bool = false
     @Published var chargeLimitPct: Int = 80
@@ -86,6 +131,10 @@ final class OPDTelemetryStore: ObservableObject {
 
     private var popoverVisible = false
     private var mainWindowVisible = false
+    private var mainWindowSection = OPDControlCenterSection.overview
+    private var mainWindowCovered = false
+    private var windowNeedsSamples: Bool { mainWindowVisible && !mainWindowCovered }
+    private var needsSubsystems: Bool { windowNeedsSamples && mainWindowSection == .overview }
     private var currentMode: Int = 0 // 0=off, 1=menubar(3s), 2=popover(1s), 3=window(1s+subsys)
     private var fbPerfOwned = false
     private var fbPerfAppliedMode: Int32 = -1
@@ -93,22 +142,26 @@ final class OPDTelemetryStore: ObservableObject {
     init() {
         self.showMenuBarMetrics = UserDefaults.standard.bool(forKey: "OPDShowMenuBarMetrics")
         bridge.onSampleUpdated = { [weak self] s, subs in
-            Task { @MainActor [weak self] in
+            // The bridge has already validated the request on the main queue.
+            // Apply it before a later stop, sleep or control change can interleave.
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.sample = s
-                self.subsystems = subs
+                if !subs.isEmpty || !self.subsystems.isEmpty { self.subsystems = subs }
+                if self.currentMode >= 2 { self.acceptPen(s.tbPenStatus ?? "") }
                 self.reloadHistory()
                 if s.kernelAvailable {
-                    let changed = self.refreshAccessories() || (self.alsEnable != s.alsAutoOn) ||
+                    let changed = self.applyAccessories((s.tbTorchOn, s.tbDoubleTapOn, s.tbPenOn)) ||
+                                  (self.alsEnable != s.alsAutoOn) ||
                                   (self.chargeLimitOn != s.chgLimitOn) ||
                                   (s.chgLimitPct > 0 && self.chargeLimitPct != Int(s.chgLimitPct)) ||
                                   (self.hallEnable != s.hallEnable)
-                    self.alsEnable = s.alsAutoOn
-                    self.chargeLimitOn = s.chgLimitOn
-                    if s.chgLimitPct >= 60 && s.chgLimitPct <= 95 {
+                    if self.alsEnable != s.alsAutoOn { self.alsEnable = s.alsAutoOn }
+                    if self.chargeLimitOn != s.chgLimitOn { self.chargeLimitOn = s.chgLimitOn }
+                    if s.chgLimitPct >= 60 && s.chgLimitPct <= 95 && self.chargeLimitPct != Int(s.chgLimitPct) {
                         self.chargeLimitPct = Int(s.chgLimitPct)
                     }
-                    self.hallEnable = s.hallEnable
+                    if self.hallEnable != s.hallEnable { self.hallEnable = s.hallEnable }
                     if changed {
                         self.onControlSwitchesChanged?()
                     }
@@ -123,10 +176,21 @@ final class OPDTelemetryStore: ObservableObject {
 
     @discardableResult
     private func refreshAccessories() -> Bool {
-        let values = (bridge.readTorch(), bridge.readDoubleTap(), bridge.readPen())
+        applyAccessories((bridge.readTorch(), bridge.readDoubleTap(), bridge.readPen()))
+    }
+
+    private func applyAccessories(_ values: (Bool, Bool, Bool)) -> Bool {
         guard values != (torch, doubleTap, pen) else { return false }
+        let lightChanged = torch != values.0
         (torch, doubleTap, pen) = values
+        if lightChanged { reconcilePolling() }
         return true
+    }
+
+    private func controlDidChange() {
+        // A read started before this write can carry the old switch value.
+        if currentMode > 0 { bridge.sampleNowIncludeSubsystems(needsSubsystems) }
+        onControlSwitchesChanged?()
     }
 
     func restoreBoardSettings() {
@@ -137,6 +201,100 @@ final class OPDTelemetryStore: ObservableObject {
             if let on = prefs.object(forKey: "TB." + action) as? Bool { setAccessory(action, on) }
         }
         refreshSwitchesFromKernel()
+        startPenMonitoring()
+    }
+
+    // Only the signed-in session calls restoreBoardSettings.
+    private func startPenMonitoring() {
+        guard !penStarted else { return }
+        penStarted = true
+        // TBPenBattery publishes on the main actor. A change of connection
+        // can indicate a different pen. Never resurrect the previous cache.
+        TBPenBattery.shared.$connected.dropFirst().sink { [weak self] _ in
+            self?.penNVT = TBPenNVT()
+        }.store(in: &penSubscriptions)
+        if readPenBattery { TBPenBattery.shared.start() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for (name, key, paused) in [
+            (NSWorkspace.screensDidSleepNotification, "display", true),
+            (NSWorkspace.screensDidWakeNotification, "display", false),
+            (NSWorkspace.sessionDidResignActiveNotification, "session", true),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session", false)
+        ] {
+            workspace.publisher(for: name).sink { [weak self] _ in
+                Task { @MainActor in self?.setDesktopPaused(key, paused) }
+            }.store(in: &penSubscriptions)
+        }
+        resetPenNotices()
+    }
+
+    func setDesktopPaused(_ key: String, _ paused: Bool) {
+        guard desktopSuspensions.contains(key) != paused else { return }
+        if paused { desktopSuspensions.insert(key) }
+        else { desktopSuspensions.remove(key) }
+        if paused {
+            penNVT = TBPenNVT()
+            penStatus = TBPenStatus()
+            if readPenBattery { TBPenBattery.shared.stop() }
+        } else if penStarted && readPenBattery && desktopSuspensions.isEmpty {
+            TBPenBattery.shared.start()
+        }
+        resetPenNotices()
+        reconcilePolling()
+    }
+
+    private func resetPenNotices() {
+        penNotice = TBPenNotice()
+        onPenNotice?(nil)
+        reconcilePenTimer()
+    }
+
+    // Reuse foreground samples. While hidden, read one bounded sysctl on
+    // supported kernels only, without starting full device telemetry.
+    private func reconcilePenTimer() {
+        penTimer?.invalidate()
+        penTimer = nil
+        guard penStarted, penNotices, desktopSuspensions.isEmpty, currentMode < 2 else { return }
+        acceptPen(bridge.readPenStatus())
+        guard penStatus.hasHall else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.penTimer != nil else { return }
+                self.acceptPen(self.bridge.readPenStatus())
+            }
+        }
+        timer.tolerance = 0.15
+        penTimer = timer
+    }
+
+    func penPower(_ battery: TBPenBattery) -> TBPenPower {
+        TBPenPower(enabled: readPenBattery, connected: battery.connected,
+                   level: battery.level, charging: battery.charging, mask: penStatus.mask,
+                   nvt: penNVT.current(at: ContinuousClock.now))
+    }
+
+    private func acceptPen(_ line: String) {
+        guard penStarted, desktopSuspensions.isEmpty else { return }
+        let next = TBPenStatus(line)
+        let now = ContinuousClock.now
+        let old = penPower(TBPenBattery.shared)
+        let leaving = next.mask == 0 && next.enabled && !next.inRange && old.historical &&
+            (next.penType == -1 || next.penType == penStatus.penType)
+        let lastDetail = leaving ? old.detail : nil
+        penNVT.observe(next, at: now)
+        if penStatus != next { penStatus = next }
+        guard penNotices, next.hasHall else {
+            penNotice = TBPenNotice()
+            return
+        }
+        let power = penPower(TBPenBattery.shared)
+        let level = power.detail ?? lastDetail
+        guard let title = penNotice.update(mask: next.mask, charging: power.charging,
+                                           hasLevel: level != nil, now: now) else { return }
+        let detail = level ??
+            (power.charging == true ? "已连接电源" : (next.mask == 0 ? "可以开始书写" : "等待笔电量信息"))
+        onPenNotice?(OPDHUDContent(icon: power.charging == true ? "bolt.fill" : "pencil.tip",
+                                  title: title, subtitle: detail))
     }
 
     func setAccessory(_ action: String, _ on: Bool) {
@@ -149,7 +307,7 @@ final class OPDTelemetryStore: ObservableObject {
         }
         if ok && action != "torch" { UserDefaults.standard.set(on, forKey: "TB." + action) }
         refreshAccessories()
-        onControlSwitchesChanged?()
+        controlDidChange()
     }
 
     func refreshSwitchesFromKernel() {
@@ -168,7 +326,7 @@ final class OPDTelemetryStore: ObservableObject {
     func setAlsEnable(_ on: Bool) {
         if bridge.setAlsEnable(on) {
             alsEnable = bridge.readAlsEnable()
-            onControlSwitchesChanged?()
+            controlDidChange()
         }
     }
 
@@ -178,7 +336,7 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setChargeLimit(val) {
             chargeLimitOn = enabled
             chargeLimitPct = targetPct
-            onControlSwitchesChanged?()
+            controlDidChange()
         }
     }
 
@@ -186,20 +344,20 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setHallEnable(on) {
             hallEnable = bridge.readHallEnable()
             UserDefaults.standard.set(!hallEnable, forKey: "TBKeepAwake")
-            onControlSwitchesChanged?()
+            controlDidChange()
         }
     }
 
     func setFbPerfDeep(_ deep: Bool) {
         fbPerfDeep = deep
         reconcileFbPerf()
-        if mainWindowVisible || popoverVisible {
-            bridge.sampleNowIncludeSubsystems(mainWindowVisible)
+        if desktopSuspensions.isEmpty && (windowNeedsSamples || popoverVisible) {
+            bridge.sampleNowIncludeSubsystems(needsSubsystems)
         }
     }
 
     private func reconcileFbPerf() {
-        let shouldRun = mainWindowVisible || popoverVisible
+        let shouldRun = desktopSuspensions.isEmpty && (needsSubsystems || popoverVisible)
         if shouldRun {
             let desired: Int32 = fbPerfDeep ? 2 : 1
             if !fbPerfOwned {
@@ -229,21 +387,38 @@ final class OPDTelemetryStore: ObservableObject {
         reconcilePolling()
     }
 
+    func setMainWindowSection(_ section: OPDControlCenterSection) {
+        guard mainWindowSection != section else { return }
+        mainWindowSection = section
+        if mainWindowVisible { reconcilePolling() }
+    }
+
     func setMainWindowVisible(_ visible: Bool) {
         mainWindowVisible = visible
         reconcilePolling()
     }
 
+    func setMainWindowCovered(_ covered: Bool) {
+        guard mainWindowCovered != covered else { return }
+        mainWindowCovered = covered
+        if mainWindowVisible { reconcilePolling() }
+    }
+
     func reconcilePolling() {
         let desired: Int
-        if mainWindowVisible { desired = 3 }
-        else if popoverVisible { desired = 2 }
-        else if showMenuBarMetrics { desired = 1 }
+        // Only Overview draws subsystem graphs. Editing text, touch settings
+        // and audio needs no 1 Hz system-wide scan or active frame counters.
+        let needsSensors = windowNeedsSamples && (mainWindowSection == .display || mainWindowSection == .power)
+        if !desktopSuspensions.isEmpty { desired = 0 }
+        else if needsSubsystems { desired = 3 }
+        else if popoverVisible || needsSensors { desired = 2 }
+        else if showMenuBarMetrics || torch { desired = 1 }
         else { desired = 0 }
 
         reconcileFbPerf()
         guard desired != currentMode else { return }
         currentMode = desired
+        reconcilePenTimer()
         switch desired {
         case 3:
             bridge.startPolling(withInterval: 1.0, includeSubsystems: true)
@@ -252,11 +427,16 @@ final class OPDTelemetryStore: ObservableObject {
         case 1:
             bridge.startPolling(withInterval: 3.0, includeSubsystems: false)
         default:
-            bridge.stopPolling()
+            bridge.pauseScheduledPolling()
         }
     }
 
     func stop() {
+        if penStarted && readPenBattery { TBPenBattery.shared.stop() }
+        penStarted = false
+        penNVT = TBPenNVT()
+        penSubscriptions.removeAll()
+        resetPenNotices()
         mainWindowVisible = false
         popoverVisible = false
         currentMode = 0
@@ -278,7 +458,7 @@ final class OPDTelemetryStore: ObservableObject {
         let t = sample.tsensMaxC
         if sample.tbPower {
             let watts = sample.batteryPowerValid ? String(format: "%.1fW", Double(sample.powerMw) / 1000) : "—"
-            return t > -50 ? "电池 \(watts) · \(String(format: "%.0f°C", t))" : "电池 \(watts)"
+            return sample.tbBatTempValid ? "电池 \(watts) · \(String(format: "%.0f°C", sample.batTempC))" : "电池 \(watts)"
         }
         if t > -50 {
             return String(format: "%.1fW · %.0f°C", w, t)
@@ -395,11 +575,12 @@ struct OPDPopoverView: View {
             VStack(spacing: 7) {
                 // 1. Power & Battery
                 powerCard
-                // 2. SoC Clocks & Thermal
-                socCard
-                // 3. Frame Pacing & Wi-Fi
-                frameAndWifiCard
-                // 4. SMMU 7-LED Strip + Entry Capsules
+                if s.tbPower {
+                    tbLiveCard
+                } else if s.kernelAvailable {
+                    socCard
+                    frameAndWifiCard
+                }
                 healthAndEntryRow
                 boardControls
             }
@@ -451,6 +632,14 @@ struct OPDPopoverView: View {
                 )
                 .frame(width: 112, height: 26)
             }
+            if s.tbPower && s.usbOnline {
+                Text(s.tbContractText)
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             OPDBatteryLimitBar(
                 socPct: Int(s.socPct),
                 limitOn: s.chgLimitOn,
@@ -458,6 +647,37 @@ struct OPDPopoverView: View {
                 charging: charging
             )
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var tbLiveCard: some View {
+        VStack(spacing: 5) {
+            HStack {
+                Label(s.tbProcessorText, systemImage: "cpu")
+                Spacer()
+                Text(s.tbModeText)
+            }
+            HStack {
+                Label("↓\(fmtRate(s.wifiRxBps / 1024)) · ↑\(fmtRate(s.wifiTxBps / 1024))", systemImage: "wifi")
+                Spacer()
+                Text(s.tbTemperatureText)
+            }
+            Button {
+                onDismiss()
+                onOpenMainWindow(.power)
+            } label: {
+                TBPenAccessoryView(telemetry: telemetry, compact: true)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("打开手写笔设置")
+        }
+        .font(.system(size: 11, weight: .medium).monospacedDigit())
+        .foregroundStyle(.white.opacity(0.92))
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -578,8 +798,29 @@ struct OPDPopoverView: View {
         .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private var healthAndEntryRow: some View {
+    var healthAndEntryRow: some View {
         HStack(spacing: 6) {
+            if s.tbPower {
+                Label(s.dpuRefreshHz > 0 ? "\(s.dpuRefreshHz) Hz" : "内屏", systemImage: "display")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 8).frame(height: 28)
+                    .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
+                if let lock = store.onLockScreen {
+                    Button(action: lock) {
+                        Label("锁屏", systemImage: "lock.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+                    .help("立即锁屏")
+                }
+            } else {
             // 7-channel SMMU LED strip
             HStack(spacing: 3.5) {
                 ForEach(0..<kOPDSmmuCbs.count, id: \.self) { i in
@@ -610,6 +851,7 @@ struct OPDPopoverView: View {
             .frame(height: 28)
             .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
 
+            }
             Spacer(minLength: 2)
 
             Button {
@@ -668,7 +910,7 @@ struct OPDPopoverView: View {
             tile("手电筒", "flashlight.on.fill", telemetry.torch) { telemetry.setAccessory("torch", $0) }
             tile("双击亮屏", "hand.tap", telemetry.doubleTap) { telemetry.setAccessory("doubleTap", $0) }
             tile("手写笔", "pencil.tip", telemetry.pen) { telemetry.setAccessory("pen", $0) }
-            tile("防休眠", "moon.zzz", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
+            tile("熄屏联网", "wifi", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
         }
     }
 

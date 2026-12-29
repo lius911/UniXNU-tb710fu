@@ -237,7 +237,13 @@ static void network_boundary(void) {
   LIST_HEAD(batch); dev.input = input_packet; dev.input_flush = flush_packets;
   for (unsigned i = 0; i < 3; i++) { s = ip_packet(&dev, false); list_add_tail(&s->list, &batch); }
   netif_receive_skb_list(&batch); assert(list_empty(&batch) && received == 3 && flushed == 1);
+  /* No following poll or packet is guaranteed for a standalone delivery. */
+  assert(!netif_receive_skb(ip_packet(&dev, false)));
+  assert(received == 4 && flushed == 2);
+  assert(!netif_rx(ip_packet(&dev, true)));
+  assert(received == 5 && flushed == 3);
   dev.input = NULL; assert(netif_receive_skb(ip_packet(&dev, false)) == -ENODEV && dev.stats.rx_dropped == 1);
+  assert(flushed == 3);
   dev.queue_wake = wake_queues;
   netif_stop_subqueue(&dev, 0); netif_stop_subqueue(&dev, 3);
   netif_wake_subqueue(&dev, 3); netif_wake_subqueue(&dev, 3);

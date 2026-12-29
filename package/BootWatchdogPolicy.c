@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Adapted from UniXNU/UniXNU-sheng@1108068537d5396edb2c63b2f8c6f5b97b0a4bbc,
 // package/BootWatchdogPolicy.c. Runs after writable Data + firmlinks mount,
-// before /sbin/launchd exec, to write disabled.plist when disable-watchdogd=1.
+// before /sbin/launchd exec, to prepare networking and optional first-boot job overrides.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
+#include <sys/stdio.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
@@ -39,11 +40,6 @@ static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] =
-    "<key>com.apple.watchdogd</key><true/>"
-    "<key>com.apple.lskdd</key><true/>"
-    "<key>com.apple.CSCSupportd</key><true/>"
-    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 static void
@@ -102,33 +98,21 @@ clean_stale_network_interfaces(proc_t p, user_addr_t scratch)
 /* -------------------------------------------------------------------------
  * Wi-Fi auto-join repair.
  *
- * Two separate defects keep the saved network from coming back by itself:
+ * The Tb710fuEthernet -> Tb710fuWifiNet migration left the en0
+ * NetworkService typed as something configd does not accept. configd's
+ * _SCNetworkInterfaceCreateWithEntity() only descends into the AirPort
+ * branch when the stored Type value is "Ethernet"; anything else, including
+ * the "Wi-Fi" and "IEEE80211" this file wrote in earlier revisions, reaches
+ * the "if unknown interface" path and the service is dropped. The value
+ * configd itself writes for a Wi-Fi interface is therefore Type = Ethernet
+ * with Hardware = AirPort, and that is what this repair now restores. It
+ * has to run before launchd because configd rewrites the file from memory
+ * afterwards.
  *
- *  1. The Tb710fuEthernet -> Tb710fuWifiNet migration left the en0
- *     NetworkService typed as something configd does not accept. configd's
- *     _SCNetworkInterfaceCreateWithEntity() only descends into the AirPort
- *     branch when the stored Type value is "Ethernet"; anything else, including
- *     the "Wi-Fi" and "IEEE80211" this file wrote in earlier revisions, reaches
- *     the "if unknown interface" path and the service is dropped. The value
- *     configd itself writes for a Wi-Fi interface is therefore Type = Ethernet
- *     with Hardware = AirPort, and that is what this repair now restores. It
- *     has to run before launchd because configd rewrites the file from memory
- *     afterwards.
- *
- *  2. airportd auto-joins by walking PreferredOrder in
- *     com.apple.airport.preferences.plist. The list is empty here because every
- *     association so far was started by the kernel, never by the daemon itself,
- *     so the daemon has nothing to walk. Fill it from the saved networks.
- *
- * The saved-network store is a binary plist whose dictionary key is the literal
- * string "wifi.network.ssid." followed by the SSID. A bplist ASCII string of 15
- * or more bytes is encoded as 0x5F, an int marker 0x10, then the byte length, so
- * the SSID length is exactly length - 18 and no printable-run guessing is
- * needed. Anything else is treated as an unexpected layout and left alone.
+ * Leave user preferences to airportd and the userspace policy reader.
+ * The first byte match in a binary plist conveys neither order nor eligibility.
  * ------------------------------------------------------------------------- */
 #define TB710FU_BOOTP_FILE_MAX 16384
-#define TB710FU_BOOTP_SSID_MARK "wifi.network.ssid."
-#define TB710FU_BOOTP_SSID_SKIP (sizeof(TB710FU_BOOTP_SSID_MARK) - 1)
 
 static char gBootPolicySource[TB710FU_BOOTP_FILE_MAX];
 static char gBootPolicyTarget[TB710FU_BOOTP_FILE_MAX];
@@ -225,31 +209,6 @@ boot_policy_write(proc_t p, user_addr_t scratch, const char *path, const char *s
     struct close_args cl = { .fd = fd };
     (void)sys_close(p, &cl, &result);
     return sent == len ? 0 : -1;
-}
-
-/* The saved SSID as the store spells it, or 0 when the layout is not the one
- * this repair understands. */
-static size_t
-boot_policy_saved_ssid(const char *data, size_t len, char *ssid, size_t cap)
-{
-    const size_t skip = TB710FU_BOOTP_SSID_SKIP;
-    for (size_t i = 0; i + skip < len; ++i) {
-        if (memcmp(data + i, TB710FU_BOOTP_SSID_MARK, skip) != 0) {
-            continue;
-        }
-        if (i < 3 || (unsigned char)data[i - 3] != 0x5f ||
-            (unsigned char)data[i - 2] != 0x10) {
-            continue;
-        }
-        const size_t total = (unsigned char)data[i - 1];
-        if (total <= skip || total - skip > cap || i + total > len) {
-            continue;
-        }
-        const size_t name_len = total - skip;
-        memcpy(ssid, data + i + skip, name_len);
-        return name_len;
-    }
-    return 0;
 }
 
 /* The saved network service for en0 was created while the interface was still
@@ -970,99 +929,6 @@ dedup_wifi_services(proc_t p, user_addr_t scratch)
            service_count - 1, len, dst);
 }
 
-static void
-seed_preferred_order(proc_t p, user_addr_t scratch)
-{
-    unsigned wifi = 0;
-    if (!PE_parse_boot_argn("wifi", &wifi, sizeof(wifi)) || wifi < 5u) {
-        return;
-    }
-    const char *known = "/Library/Preferences/com.apple.wifi.known-networks.plist";
-    const size_t known_len = boot_policy_read(p, scratch, known, gBootPolicySource,
-                                              sizeof(gBootPolicySource));
-    if (!known_len) {
-        printf("TB710FU boot-policy: no saved Wi-Fi network, preferred order left empty\n");
-        return;
-    }
-    if (known_len == sizeof(gBootPolicySource)) {
-        printf("TB710FU boot-policy: saved network store larger than this repair reads\n");
-        return;
-    }
-    char ssid[33] = { 0 };
-    const size_t ssid_len = boot_policy_saved_ssid(gBootPolicySource, known_len, ssid, 32);
-    if (!ssid_len) {
-        printf("TB710FU boot-policy: saved network store has no ssid key this build reads\n");
-        return;
-    }
-    const char *prefs = "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist";
-    const size_t prefs_len = boot_policy_read(p, scratch, prefs, gBootPolicySource,
-                                              sizeof(gBootPolicySource));
-    if (!prefs_len) {
-        printf("TB710FU boot-policy: airport preferences unreadable, preferred order left empty\n");
-        return;
-    }
-    if (prefs_len == sizeof(gBootPolicySource)) {
-        printf("TB710FU boot-policy: airport preferences larger than this repair reads\n");
-        return;
-    }
-    const char *key = "<key>PreferredOrder</key>";
-    const char *at = boot_policy_find(gBootPolicySource, prefs_len, key);
-    if (!at) {
-        printf("TB710FU boot-policy: airport preferences carry no PreferredOrder key\n");
-        return;
-    }
-    const char *end = gBootPolicySource + prefs_len;
-    const char *empty = at + strlen(key);
-    while (empty < end && (*empty == ' ' || *empty == '\t' || *empty == '\n' || *empty == '\r')) {
-        ++empty;
-    }
-    const char *empty_tag = "<array/>";
-    const size_t empty_len = strlen(empty_tag);
-    if ((size_t)(end - empty) < empty_len || memcmp(empty, empty_tag, empty_len) != 0) {
-        printf("TB710FU boot-policy: preferred order has no empty array to seed\n");
-        return;
-    }
-    const char *open_tag = "<array><string>";
-    const char *close_tag = "</string></array>";
-    // Each byte of the ASCII bplist key expands to at most five XML bytes.
-    char insert[sizeof("<array><string></string></array>") + (sizeof(ssid) - 1) * 5];
-    size_t used = strlen(open_tag);
-    memcpy(insert, open_tag, used);
-    for (size_t i = 0; i < ssid_len; ++i) {
-        const unsigned char c = (unsigned char)ssid[i];
-        if (c < ' ' || c == 0x7f) {
-            printf("TB710FU boot-policy: saved Wi-Fi name contains control byte 0x%02x\n", c);
-            return;
-        }
-        const char *entity = c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : NULL;
-        if (entity) {
-            const size_t entity_len = strlen(entity);
-            memcpy(insert + used, entity, entity_len);
-            used += entity_len;
-        } else {
-            insert[used++] = (char)c;
-        }
-    }
-    memcpy(insert + used, close_tag, strlen(close_tag));
-    used += strlen(close_tag);
-
-    const size_t head = (size_t)(empty - gBootPolicySource);
-    const size_t tail_at = head + empty_len;
-    if (tail_at > prefs_len || head + used + (prefs_len - tail_at) > sizeof(gBootPolicyTarget)) {
-        printf("TB710FU boot-policy: airport preferences too large to repair\n");
-        return;
-    }
-    memcpy(gBootPolicyTarget, gBootPolicySource, head);
-    memcpy(gBootPolicyTarget + head, insert, used);
-    memcpy(gBootPolicyTarget + head + used, gBootPolicySource + tail_at, prefs_len - tail_at);
-    const size_t out_len = head + used + (prefs_len - tail_at);
-    if (boot_policy_write(p, scratch, prefs, gBootPolicyTarget, out_len) != 0) {
-        printf("TB710FU boot-policy: airport preferences write failed\n");
-        return;
-    }
-    printf("TB710FU boot-policy: preferred Wi-Fi network \"%s\" added to the airport order\n", ssid);
-}
-
 // LoginWindow only powers the controller. In the user's session run an event-driven
 // NSRunLoop (wake, unlock, BT power-on, device disconnect) with bounded exponential
 // backoff. Only page paired keyboards and pointing devices. Leave gamepad
@@ -1233,9 +1099,7 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
-    unsigned enabled = 0;
     char jobs[256] = { 0 };
-    PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
@@ -1245,56 +1109,55 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     repair_wifi_service(p, scratch);
     /* After the retype, so the duplicate scan sees the shape configd accepts. */
     dedup_wifi_services(p, scratch);
-    seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
 
-    if (!enabled && !jobs[0]) {
-        tb710fu_watchdog_policy_status = 0;
-        if (tb710fu_cdc_notify_root_ready) {
-            tb710fu_cdc_notify_root_ready();
-        }
-        return 0;
-    }
+    /* The watchdogd exit guard is independent (platform patch 0015).
+     * launchd owns this database, including the user's Remote Login setting.
+     * Only an explicit disable-jobs list may seed an absent database. */
+    int error = 0;
+    const char *labels = jobs;
+    while (*labels == ',') ++labels;
+    if (!*labels) goto notify;
 
     char policy[2048];
     policy[0] = '\0';
     strlcat(policy, policy_head, sizeof(policy));
-    if (enabled) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
+    for (const char *c = labels; *c;) {
+        if ((error = append_job(policy, sizeof(policy), &c)) != 0) goto notify;
     }
-    int error = 0;
-    for (const char *c = jobs; *c;) {
-        if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            tb710fu_watchdog_policy_status = error;
-            printf("TB710FU boot-policy: invalid disable-jobs (%d)\n", error);
-            return error;
-        }
+    if (strlcat(policy, policy_tail, sizeof(policy)) >= sizeof(policy)) {
+        error = ENAMETOOLONG;
+        goto notify;
     }
-    strlcat(policy, policy_tail, sizeof(policy));
 
     int32_t result = 0;
     int fd = -1;
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) {
-        goto done;
-    }
+    const char *tmp = "/private/var/db/com.apple.xpc.launchd/.tb710fu-disabled.seed";
+    if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) goto notify;
     struct mkdir_args md = { .path = scratch, .mode = 0755 };
     error = mkdir(p, &md, &result);
-    if (error && error != EEXIST) {
-        goto done;
+    if (error && error != EEXIST) goto notify;
+
+    /* Leave an existing database and migration marker untouched, in any
+     * format. RENAME_EXCL also protects a file created after this lookup. */
+    if ((error = copyout(path, scratch + 0x100, strlen(path) + 1)) != 0) goto notify;
+    struct open_args lookup = { .path = scratch + 0x100, .flags = O_RDONLY | O_NOFOLLOW };
+    error = open(p, &lookup, &result);
+    if (!error) {
+        struct close_args cl = { .fd = result };
+        error = sys_close(p, &cl, &result);
+        goto notify;
     }
-    if ((error = copyout(path, scratch, strlen(path) + 1)) != 0) {
-        goto done;
-    }
+    if (error != ENOENT) goto notify;
+    if ((error = copyout(tmp, scratch, strlen(tmp) + 1)) != 0) goto notify;
     struct open_args op = {
         .path = scratch,
-        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
         .mode = 0644,
     };
-    if ((error = open(p, &op, &result)) != 0) {
-        goto done;
-    }
+    if ((error = open(p, &op, &result)) != 0) goto notify;
     fd = result;
     for (size_t sent = 0, policy_len = strlen(policy); sent < policy_len;) {
         size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
@@ -1343,6 +1206,20 @@ done:
         }
     }
     if (!error) {
+        struct renameatx_np_args publish = {
+            .fromfd = AT_FDCWD, .from = scratch,
+            .tofd = AT_FDCWD, .to = scratch + 0x100, .flags = RENAME_EXCL,
+        };
+        error = renameatx_np(p, &publish, &result);
+    }
+    if (error) {
+        /* Only our successful exclusive open can reach this cleanup. */
+        struct unlink_args cleanup = { .path = scratch };
+        (void)unlink(p, &cleanup, &result);
+        if (error == EEXIST) error = 0;
+        goto notify;
+    }
+    {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
         error = copyout(marker, scratch, strlen(marker) + 1);
         if (!error) {
@@ -1360,15 +1237,9 @@ done:
             }
         }
     }
+    printf("TB710FU boot-policy: seed launchd overrides status=%d\n", error);
+notify:
     tb710fu_watchdog_policy_status = error;
-    printf("TB710FU boot-policy: disable-watchdogd=%u status=%d\n", enabled, error);
-    if (!error && enabled == 1u) {
-        /* The plist only gates launchd's job import; pl45b showed the job still ran
-         * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The
-         * kernel side of the same boot argument (patch 0050) is what keeps that exit
-         * from becoming a panic, so report both halves in one place. */
-        printf("TB710FU boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
-    }
     if (tb710fu_cdc_notify_root_ready) {
         tb710fu_cdc_notify_root_ready();
     }

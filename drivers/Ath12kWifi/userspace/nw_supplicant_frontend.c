@@ -7,7 +7,9 @@
 #include <unistd.h>
 #include "config.h"
 #include "wpa_supplicant_i.h"
+#include "bss.h"
 #include "ctrl_iface.h"
+#include "nw_abi.h"
 #include "nw_supplicant_frontend.h"
 
 extern void nw_sheng_report_auth_failure(void *priv);
@@ -23,7 +25,8 @@ extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int 
  * the driver asks the system which network the user preferred and which
  * passphrase belongs to it:
  *
- *   SSID       PreferredOrder[0] in com.apple.airport.preferences.plist
+ *   SSID       first eligible PreferredOrder entry, or the sole eligible
+ *              saved network if the order is empty
  *   passphrase generic-password item in the keychain, service "AirPort",
  *              account = SSID  (the item macOS itself writes)
  *
@@ -45,17 +48,22 @@ struct store {
   void *(*data_create)(const void *, const u8 *, long);
   void *(*plist_create)(const void *, const void *, unsigned long, void **, void **);
   const void *(*dictionary_get)(const void *, const void *);
+  void (*dictionary_apply)(const void *, void (*)(const void *, const void *, void *), void *);
+  unsigned long (*type_id)(const void *);
+  unsigned long (*dictionary_type)(void), (*array_type)(void), (*string_type)(void);
+  unsigned long (*number_type)(void);
+  unsigned char (*number_get)(const void *, long, void *);
   long (*array_count)(const void *);
   const void *(*array_get)(const void *, long);
-  int (*string_get_c_string)(const void *, char *, long, unsigned);
-  const void *(*string_create)(const void *, const char *, unsigned);
+  unsigned char (*string_get_c_string)(const void *, char *, long, unsigned);
+  void *(*string_create)(const void *, const char *, unsigned);
   void (*release)(const void *);
   int (*item_copy_matching)(const void *, const void **);
   const void *(*data_get_bytes)(const void *);
   long (*data_get_length)(const void *);
   const void *ksec_class, *ksec_class_generic_password, *ksec_attr_service;
   const void *ksec_attr_account, *ksec_return_data, *ksec_match_limit;
-  const void *ksec_match_limit_one, *kcf_boolean_true;
+  const void *ksec_match_limit_one, *kcf_boolean_true, *kcf_boolean_false;
 };
 
 /* dlsym of an exported CF constant yields the address of the variable, not the
@@ -87,6 +95,13 @@ static int store_open(struct store *s)
   if (sym_function(s->core, "CFDataCreate", &s->data_create, sizeof(s->data_create)) ||
       sym_function(s->core, "CFPropertyListCreateWithData", &s->plist_create, sizeof(s->plist_create)) ||
       sym_function(s->core, "CFDictionaryGetValue", &s->dictionary_get, sizeof(s->dictionary_get)) ||
+      sym_function(s->core, "CFDictionaryApplyFunction", &s->dictionary_apply, sizeof(s->dictionary_apply)) ||
+      sym_function(s->core, "CFGetTypeID", &s->type_id, sizeof(s->type_id)) ||
+      sym_function(s->core, "CFDictionaryGetTypeID", &s->dictionary_type, sizeof(s->dictionary_type)) ||
+      sym_function(s->core, "CFArrayGetTypeID", &s->array_type, sizeof(s->array_type)) ||
+      sym_function(s->core, "CFStringGetTypeID", &s->string_type, sizeof(s->string_type)) ||
+      sym_function(s->core, "CFNumberGetTypeID", &s->number_type, sizeof(s->number_type)) ||
+      sym_function(s->core, "CFNumberGetValue", &s->number_get, sizeof(s->number_get)) ||
       sym_function(s->core, "CFArrayGetCount", &s->array_count, sizeof(s->array_count)) ||
       sym_function(s->core, "CFArrayGetValueAtIndex", &s->array_get, sizeof(s->array_get)) ||
       sym_function(s->core, "CFStringGetCString", &s->string_get_c_string, sizeof(s->string_get_c_string)) ||
@@ -96,6 +111,8 @@ static int store_open(struct store *s)
     memset(s, 0, sizeof(*s));
     return -1;
   }
+  s->kcf_boolean_true = sym_value(s->core, "kCFBooleanTrue");
+  s->kcf_boolean_false = sym_value(s->core, "kCFBooleanFalse");
   s->security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
   if (!s->security) return 0; /* Preferred order alone still works. */
   if (sym_function(s->security, "SecItemCopyMatching", &s->item_copy_matching, sizeof(s->item_copy_matching)) ||
@@ -115,7 +132,6 @@ static int store_open(struct store *s)
   s->ksec_return_data = sym_value(s->security, "kSecReturnData");
   s->ksec_match_limit = sym_value(s->security, "kSecMatchLimit");
   s->ksec_match_limit_one = sym_value(s->security, "kSecMatchLimitOne");
-  s->kcf_boolean_true = sym_value(s->core, "kCFBooleanTrue");
   if (!s->ksec_class || !s->ksec_class_generic_password || !s->ksec_attr_service ||
       !s->ksec_attr_account || !s->ksec_return_data || !s->ksec_match_limit ||
       !s->ksec_match_limit_one || !s->kcf_boolean_true) {
@@ -133,47 +149,139 @@ static void store_close(struct store *s)
   memset(s, 0, sizeof(*s));
 }
 
-static int read_file(const char *path, u8 *bytes, size_t capacity, size_t *length)
+static void *store_plist(struct store *s, const char *path, int *absent)
 {
   int fd = open(path, O_RDONLY);
-  ssize_t got;
-  if (fd < 0) return -1;
-  got = read(fd, bytes, capacity);
+  *absent = fd < 0 && errno == ENOENT;
+  if (fd < 0) return NULL;
+  off_t length = lseek(fd, 0, SEEK_END);
+  u8 *bytes = length > 0 && length <= 64 * 1024 && lseek(fd, 0, SEEK_SET) == 0 ?
+              os_malloc((size_t)length) : NULL;
+  off_t used = 0;
+  while (bytes && used < length) {
+    ssize_t got = read(fd, bytes + used, (size_t)(length - used));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    used += got;
+  }
   close(fd);
-  if (got <= 0) return -1;
-  *length = (size_t)got;
-  return 0;
+  void *data = bytes && used == length ? s->data_create(NULL, bytes, (long)length) : NULL;
+  os_free(bytes);
+  if (!data) return NULL;
+  void *plist = s->plist_create(NULL, data, 0, NULL, NULL);
+  s->release(data);
+  if (plist && s->type_id(plist) != s->dictionary_type()) {
+    s->release(plist);
+    return NULL;
+  }
+  return plist;
 }
 
-/* The preferred order lists the networks the user joined, best first. Taking
- * its head is the same decision airportd makes when it does associate. */
-static int store_preferred_ssid(char *out, size_t size)
+static const void *store_field(struct store *s, const void *dict, const char *name)
 {
-  static const char path[] =
-      "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist";
-  u8 bytes[64 * 1024];
-  size_t length = 0;
-  struct store s;
-  int result = -1;
-  if (read_file(path, bytes, sizeof(bytes), &length)) return -1;
-  if (store_open(&s)) return -1;
-  {
-    void *data = s.data_create(NULL, bytes, (long)length);
-    /* CFPropertyListCreateWithData takes the allocator first; the bytes follow. */
-    void *plist = data ? s.plist_create(NULL, data, 0, NULL, NULL) : NULL;
-    if (plist) {
-      void *key = cf_string(&s, "PreferredOrder");
-      const void *order = key ? s.dictionary_get(plist, key) : NULL;
-      if (order && s.array_count(order) > 0) {
-        const void *first = s.array_get(order, 0);
-        if (first && s.string_get_c_string(first, out, (long)size, CF_UTF8)) result = 0;
-      }
-      if (key) s.release(key);
-      s.release(plist);
-    }
-    if (data) s.release(data);
+  void *key = cf_string(s, name);
+  const void *value = key && dict ? s->dictionary_get(dict, key) : NULL;
+  if (key) s->release(key);
+  return value;
+}
+
+#define KNOWN_PREFIX "wifi.network.ssid."
+struct policy_choice {
+  struct store *store;
+  const char *issue;
+  char ssid[STORE_SSID_MAX];
+  int passwordless, owe_only;
+  unsigned eligible;
+};
+
+static int store_string(struct store *s, const void *value, char *out, size_t size)
+{
+  return value && s->type_id(value) == s->string_type() &&
+         s->string_get_c_string(value, out, (long)size, CF_UTF8);
+}
+
+/* Missing keychain items are also possible for a protected network while
+ * the user is locked out. Only explicit saved security metadata can allow
+ * passwordless selection. */
+static int passwordless_type(const char *name)
+{
+  return !os_strcmp(name, "Open") || !os_strcmp(name, "None") ||
+         !os_strcmp(name, "OWE") || !os_strcmp(name, "OWE Transition");
+}
+
+static void consider_known(const void *key, const void *record, void *context)
+{
+  struct policy_choice *choice = context;
+  struct store *s = choice->store;
+  char name[sizeof(KNOWN_PREFIX) - 1 + STORE_SSID_MAX], security[64];
+  if (!record || s->type_id(record) != s->dictionary_type() ||
+      !store_string(s, key, name, sizeof(name)) ||
+      os_strncmp(name, KNOWN_PREFIX, sizeof(KNOWN_PREFIX) - 1)) return;
+  const char *ssid = name + sizeof(KNOWN_PREFIX) - 1;
+  const void *disabled = store_field(s, record, "AutoJoinDisabled");
+  if (!*ssid) return;
+  if (disabled && disabled != s->kcf_boolean_false) {
+    int value;
+    /* kCFNumberIntType = 9. Never coerce strings into policy booleans. */
+    if (s->type_id(disabled) != s->number_type() ||
+        !s->number_get(disabled, 9, &value) || value != 0) return;
   }
+  if (++choice->eligible != 1) return; /* A CFDictionary has no priority order. */
+  os_strlcpy(choice->ssid, ssid, sizeof(choice->ssid));
+  const void *type = store_field(s, record, "SupportedSecurityTypes");
+  if (store_string(s, type, security, sizeof(security))) {
+    choice->passwordless = passwordless_type(security);
+    choice->owe_only = !os_strcmp(security, "OWE");
+  }
+}
+
+static int choose_saved(struct store *s, const void *order, const void *known,
+                        struct policy_choice *choice)
+{
+  choice->store = s;
+  if (order && s->type_id(order) != s->array_type()) { choice->issue = "invalid_order"; return -1; }
+  long count = order ? s->array_count(order) : 0;
+  if (!count && known) s->dictionary_apply(known, consider_known, choice);
+  for (long i = 0; i < count; ++i) {
+    char ssid[STORE_SSID_MAX], name[sizeof(KNOWN_PREFIX) - 1 + STORE_SSID_MAX];
+    if (!store_string(s, s->array_get(order, i), ssid, sizeof(ssid)) || !*ssid) continue;
+    if (!known) {
+      /* Older installations can have a preferred order alone. Keep the
+       * existing authenticated path, never infer open from a missing item. */
+      os_strlcpy(choice->ssid, ssid, sizeof(choice->ssid));
+      choice->eligible = 1;
+      break;
+    }
+    os_snprintf(name, sizeof(name), KNOWN_PREFIX "%s", ssid);
+    void *key = cf_string(s, name);
+    if (!key) { choice->issue = "unavailable"; return -1; }
+    consider_known(key, s->dictionary_get(known, key), choice);
+    s->release(key);
+    if (choice->eligible) break;
+  }
+  choice->issue = !choice->eligible ? "no_candidate" : choice->eligible > 1 ? "ambiguous" : NULL;
+  return choice->eligible == 1 ? 0 : -1;
+}
+
+static int store_preferred_ssid(struct policy_choice *choice)
+{
+  struct store s;
+  choice->issue = "unavailable";
+  if (store_open(&s)) return -1;
+  int prefs_absent, known_absent;
+  void *prefs = store_plist(&s,
+      "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist", &prefs_absent);
+  void *known = store_plist(&s, "/Library/Preferences/com.apple.wifi.known-networks.plist",
+                            &known_absent);
+  /* A failed read is not an empty preference or permission to ignore a disabled record. */
+  int result = -1;
+  if ((prefs || prefs_absent) && (known || known_absent))
+    result = choose_saved(&s, store_field(&s, prefs, "PreferredOrder"), known, choice);
+  else choice->issue = "read_failed";
+  if (known) s.release(known);
+  if (prefs) s.release(prefs);
   store_close(&s);
+  choice->store = NULL;
   return result;
 }
 
@@ -270,7 +378,7 @@ static int fixed_command(struct wpa_supplicant *supplicant, const char *text)
  * RAM, so removing the old one first also drops the previous SME, PMK and
  * handshake ownership. */
 static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, size_t ssid_length,
-                           const u8 *bssid, const char *password, size_t password_length)
+                           const u8 *bssid, const char *password, size_t password_length, int owe_only)
 {
   char text[512] = "ADD_NETWORK";
   char ssid_hex[65];
@@ -284,12 +392,12 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
     if (command(supplicant, text, 0)) goto fail;
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id,
-              !password_length ? "NONE OWE" :
+              owe_only ? "OWE" : !password_length ? "NONE OWE" :
               password_length == 64 ? "WPA-PSK WPA-PSK-SHA256 FT-PSK" :
                                       "WPA-PSK WPA-PSK-SHA256 FT-PSK SAE FT-SAE");
   if (command(supplicant, text, 0)) goto fail;
   /* OWE also negotiates protected management frames. Keep open APs usable. */
-  os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
+  os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w %d", id, owe_only ? 2 : 1);
   if (command(supplicant, text, 0)) goto fail;
   if (password_length) {
     char encoded[64 + 1];
@@ -354,7 +462,43 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
    * a different network, so the old SME, PMK and handshake ownership go first. */
   if (fixed_command(supplicant, "REMOVE_NETWORK all")) return -1;
   return install_profile(supplicant, ssid, ssid_length, bssid, (const char *)password,
-                         password_length);
+                         password_length, 0);
+}
+
+static struct wpa_ssid *only_enabled_profile(struct wpa_supplicant *supplicant)
+{
+  struct wpa_ssid *profile = NULL;
+  for (struct wpa_ssid *entry = supplicant->conf->ssid; entry; entry = entry->next) {
+    if (entry->disabled) continue;
+    if (profile) return NULL; /* Multiple active profiles retain upstream priority. */
+    profile = entry;
+  }
+  return profile;
+}
+
+/* Keep the upstream order within each band and all candidates, including
+ * incompatible peers the SME must reject. */
+int nw_supplicant_order_candidates(struct wpa_supplicant *supplicant)
+{
+  struct wpa_ssid *profile = only_enabled_profile(supplicant);
+  struct wpa_bss **results = supplicant->last_scan_res;
+  if (!profile || profile->bssid_set ||
+      !profile->ssid_len || supplicant->wpa_state >= WPA_ASSOCIATED ||
+      os_strcmp(supplicant->driver->name, "sheng") != 0) return 0;
+
+  size_t next = 0;
+  for (size_t i = 0; i < supplicant->last_scan_res_used; ++i) {
+    struct wpa_bss *bss = results[i];
+    if (bss->freq < 5000 || bss->freq >= 5925 ||
+        bss->ssid_len != profile->ssid_len ||
+        os_memcmp(bss->ssid, profile->ssid, profile->ssid_len)) continue;
+    if (i != next) {
+      os_memmove(results + next + 1, results + next, (i - next) * sizeof(*results));
+      results[next] = bss;
+    }
+    ++next;
+  }
+  return 1;
 }
 
 static int has_enabled_network(struct wpa_supplicant *supplicant)
@@ -369,10 +513,11 @@ static int has_enabled_network(struct wpa_supplicant *supplicant)
 int nw_supplicant_autoselect(void *context)
 {
   struct wpa_supplicant *supplicant = context;
-  char ssid[STORE_SSID_MAX], passphrase[STORE_PASSPHRASE_MAX];
+  struct policy_choice choice = {0};
+  char *ssid = choice.ssid, passphrase[STORE_PASSPHRASE_MAX];
   const char *text;
   size_t ssid_length = 0, passphrase_length = 0;
-  int pref_rc = 0, sec_status = 0, result = -1;
+  int sec_status = 0, result = -1;
   if (!supplicant || !supplicant->conf) return -1;
   /* Only the idle boot state qualifies.  A live or in-progress connection is
    * never touched. */
@@ -386,44 +531,35 @@ int nw_supplicant_autoselect(void *context)
   }
   if (nw_supplicant_preferred_ssid) {
     text = nw_supplicant_preferred_ssid();
-    if (!text || os_strlcpy(ssid, text, sizeof(ssid)) >= sizeof(ssid)) {
-      pref_rc = -1;
-      wpa_printf(MSG_WARNING, "sheng-wifi: autoselect pref=%d", pref_rc);
+    if (!text || os_strlcpy(ssid, text, sizeof(choice.ssid)) >= sizeof(choice.ssid)) {
       return -1;
     }
-  } else if (store_preferred_ssid(ssid, sizeof(ssid))) {
-    pref_rc = -1;
-    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect pref=%d", pref_rc);
-    return -1;
+  } else if (store_preferred_ssid(&choice)) {
+    return NW_POLICY_PENDING;
   }
   ssid_length = os_strlen(ssid);
   if (!ssid_length || ssid_length > 32) {
-    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect invalid ssid_len=%zu", ssid_length);
     return -1;
   }
-  if (nw_supplicant_passphrase_source) {
+  if (!choice.passwordless && nw_supplicant_passphrase_source) {
     text = nw_supplicant_passphrase_source(ssid);
     if (text && os_strlcpy(passphrase, text, sizeof(passphrase)) < sizeof(passphrase))
       passphrase_length = os_strlen(passphrase);
-  } else if (!store_passphrase(ssid, passphrase, sizeof(passphrase), &sec_status)) {
+    if (!text) sec_status = -25300;
+  } else if (!choice.passwordless &&
+             !store_passphrase(ssid, passphrase, sizeof(passphrase), &sec_status)) {
     passphrase_length = os_strlen(passphrase);
   }
   if (passphrase_length && passphrase_length < 8) passphrase_length = 0;
-  /* Only errSecItemNotFound (-25300) can indicate an open network; other
-   * keychain failures must not install a bogus open profile. */
-  if (!passphrase_length && !nw_supplicant_passphrase_source && sec_status != -25300) {
-    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect state=%d pref=%d ssid_len=%zu sec=%d pass_len=0 skip=1",
-               supplicant->wpa_state, pref_rc, ssid_length, sec_status);
+  if (!passphrase_length && !choice.passwordless) {
     forced_memzero(passphrase, sizeof(passphrase));
-    forced_memzero(ssid, sizeof(ssid));
-    return -1;
+    forced_memzero(ssid, sizeof(choice.ssid));
+    return NW_POLICY_PENDING;
   }
   result = install_profile(supplicant, (const u8 *)ssid, ssid_length, NULL,
-                           passphrase_length ? passphrase : NULL, passphrase_length);
-  wpa_printf(MSG_WARNING, "sheng-wifi: autoselect state=%d pref=%d ssid_len=%zu sec=%d pass_len=%zu install=%d",
-             supplicant->wpa_state, pref_rc, ssid_length, sec_status, passphrase_length, result);
+                           passphrase_length ? passphrase : NULL, passphrase_length, choice.owe_only);
   forced_memzero(passphrase, sizeof(passphrase));
-  forced_memzero(ssid, sizeof(ssid));
+  forced_memzero(ssid, sizeof(choice.ssid));
   return result;
 }
 
@@ -444,6 +580,19 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
       char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
       os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
     } else result = fixed_command(supplicant, "SCAN");
+    /* SCAN freq= consults a channel table this backend does not expose.
+     * The manual scan runs on the event loop after this callback returns. */
+    size_t bytes;
+    const u8 *frequencies = nw_control_get(event, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
+    if (!result && supplicant->scan_req == MANUAL_SCAN_REQ && frequencies && bytes &&
+        bytes % 4 == 0 && bytes / 4 <= NW_WIFI_SCAN_FREQUENCIES_MAX) {
+      int *list = os_calloc(bytes / 4 + 1, sizeof(*list));
+      if (list) {
+        for (size_t i = 0; i < bytes / 4; ++i) list[i] = (int)WPA_GET_LE32(frequencies + 4 * i);
+        os_free(supplicant->manual_scan_freqs);
+        supplicant->manual_scan_freqs = list;
+      }
+    }
     break;
   }
   case NW_CONTROL_POWER_REQUEST: {

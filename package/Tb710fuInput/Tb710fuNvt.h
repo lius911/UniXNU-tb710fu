@@ -101,6 +101,16 @@ int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity);
 
+#define TB710FU_NVT_WATCHDOG_FRAMES 10u
+
+/* Armed by a standby wake until the first valid point report, including idle. */
+struct tb710fu_nvt_resume {
+    int armed;
+    unsigned streak;
+};
+
+int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first);
+
 /* One SPI transaction. The driver gives this to GENI; the host tests provide
  * a model. `len` covers the whole transaction including the command byte. */
 struct tb710fu_nvt_bus {
@@ -158,13 +168,17 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_EVENT_RESET_COMP 0x60u
 #define TB710FU_NVT_EVENT_FWINFO     0x78u
 #define TB710FU_NVT_HOST_CMD_PEN     0x7Bu
+#define TB710FU_NVT_HOST_CMD_HAPTICS 0x7Cu
 #define TB710FU_NVT_HOST_CMD_FW_CRC  0xAEu
 #define TB710FU_NVT_PEN_OFFSET       65u
 #define TB710FU_NVT_PEN_LEN          14u
 #define TB710FU_NVT_PEN_MAX_X        32000u
 #define TB710FU_NVT_PEN_MAX_Y        20000u
-#define TB710FU_NVT_PEN_MAX_PRESSURE 4095u
+#define TB710FU_NVT_PEN_MAX_PRESSURE 8191u
 #define TB710FU_NVT_PEN_MAX_TILT     60
+#define TB710FU_NVT_PEN_ACK_MS       20u
+#define TB710FU_NVT_PEN_ATTEMPTS     5u
+#define TB710FU_NVT_PEN_TAIL_NS      40000000ull
 #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
 #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
 #define TB710FU_NVT_MAX_PARTITIONS   64u
@@ -243,7 +257,20 @@ int tb710fu_nvt_core_process(struct tb710fu_nvt_core *core, const uint8_t *frame
                              int32_t panel_width, int32_t panel_height,
                              struct tb710fu_nvt_contact *out, int max);
 
+enum tb710fu_nvt_pen_kind {
+    TB710FU_NVT_PEN_UNKNOWN = 0,
+    TB710FU_NVT_PEN_IDENTITY,
+    TB710FU_NVT_PEN_ABSENT,
+    TB710FU_NVT_PEN_OUT_OF_RANGE,
+    TB710FU_NVT_PEN_HOVER,
+    TB710FU_NVT_PEN_CONTACT,
+    TB710FU_NVT_PEN_DETECTED,
+    TB710FU_NVT_PEN_ENTERED,
+    TB710FU_NVT_PEN_KIND_COUNT
+};
+
 struct tb710fu_nvt_pen {
+    enum tb710fu_nvt_pen_kind kind;
     uint8_t format_id;
     uint8_t btn1;
     uint8_t btn2;
@@ -251,12 +278,63 @@ struct tb710fu_nvt_pen {
     uint16_t x;
     uint16_t y;
     uint16_t pressure;
+    uint16_t raw_pressure;
     uint16_t distance;
     int8_t tilt_x;
     int8_t tilt_y;
 };
 
+/* Positive, coordinate-checked samples before HID clamping. No raw values
+ * or positions are kept. Missing/metadata reports must not call this. */
+#define TB710FU_NVT_PEN_BINS 6u
+static inline unsigned tb710fu_nvt_pen_bin(uint16_t pressure)
+{
+    return pressure <= 64u ? 0u : pressure <= 128u ? 1u : pressure <= 256u ? 2u :
+        pressure <= 512u ? 3u : pressure <= TB710FU_NVT_PEN_MAX_PRESSURE ? 4u : 5u;
+}
+static inline int tb710fu_nvt_pen_first(uint64_t *last_positive, uint64_t now_ns,
+                                       uint16_t pressure)
+{
+    const uint64_t last = *last_positive;
+    *last_positive = pressure ? now_ns : 0;
+    return pressure && (!last || now_ns < last || now_ns - last >= TB710FU_NVT_PEN_TAIL_NS);
+}
+
+/* One command belongs to the touch poller. Read the ACK on a later pass so
+ * the 20 ms firmware wait does not stop delivery of touch or pen reports. */
+struct tb710fu_nvt_pen_cmd {
+    uint64_t due_ns;
+    unsigned attempts;
+    int mode;
+    int waiting_ack;
+    int pending;
+    int rc;
+};
+
+void tb710fu_nvt_pen_begin(struct tb710fu_nvt_pen_cmd *cmd, int mode);
+void tb710fu_nvt_pen_step(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_pen_cmd *cmd,
+                          uint64_t now_ns);
+/* Cap a poller's sleep at the earliest command or tip-up deadline, including
+ * bus-error paths. Pass zero for last_ns when there is no active HID report. */
+unsigned tb710fu_nvt_pen_wait_ms(const struct tb710fu_nvt_pen_cmd *cmd, uint64_t last_ns,
+                                 uint64_t now_ns, unsigned requested_ms);
+/* The first page after DETECT/ENTER can still be metadata. Keep polling
+ * at the active rate for one lit idle interval without inventing contact.
+ * No report or IRQ other than a fresh mode transition extends this window. */
+static inline unsigned tb710fu_nvt_pen_acquire_ms(uint64_t detected_ns, uint64_t now_ns,
+                                                   unsigned normal_ms)
+{
+    if (detected_ns && now_ns >= detected_ns && now_ns - detected_ns < 16000000ull &&
+        normal_ms > 2u) return 2u;
+    return normal_ms;
+}
+
 int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable);
+int tb710fu_nvt_set_pen_pairing(struct tb710fu_nvt_chip *chip, int searching);
+/* NT36532 DPR notifications occupy the point header, not the pen trailer. */
+int tb710fu_nvt_pen_notification(const uint8_t *report, size_t bytes);
+/* On a complete packet, kind distinguishes even the non-data formats.
+ * Returns 1 for a 0x01 data packet, 0 for other formats, or a negative error. */
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out);
 
 #endif /* TB710FU_NVT_H */

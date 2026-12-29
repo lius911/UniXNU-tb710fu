@@ -7,11 +7,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 import package_source_storage as pack
+from adt_set_defaults import enc_prop
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = None
@@ -119,6 +121,75 @@ def real_bundle():
     parts = [(policies / name / 'manifest.header.bin').read_bytes() for name in ('OS', 'SystemOS', 'App')]
     return struct.pack('<8sQQQ', b'VROOTB01', 1, 3, 1712) + b''.join(
         struct.pack('<QQ', 80 + index * 544, 544) for index in range(3)) + b''.join(parts)
+
+
+class CpuAffinity(unittest.TestCase):
+    @staticmethod
+    def node(name, properties=(), children=()):
+        props = [('name', name.encode() + b'\0'), *properties]
+        return (struct.pack('<II', len(props), len(children)) +
+                b''.join(enc_prop(*prop) for prop in props) + b''.join(children))
+
+    def adt(self, cpu1):
+        cores = [self.node(f'cpu{i}', [('reg', struct.pack('<I', addr)),
+                                       ('cluster-type', b'P\0\0\0' if i else b'E\0\0\0')])
+                 for i, addr in enumerate((0, cpu1, 0x400, 0x500, 0x600, 0x700))]
+        return self.node('device-tree', children=[
+            self.node('chosen', [('random-seed', bytes(range(256)))],
+                      [self.node('memory-map', [('RootPolicies', bytes(16))])]),
+            self.node('cpus', children=cores),
+            self.node('arm-io', children=[self.node('intc', [('compatible', b'arm,gic-v3\0')])])])
+
+    def framework(self, disabled):
+        # Model the decoded UniXNU nodes, including non-CPU siblings and
+        # reverse firmware enumeration order. No private FDT is needed.
+        entries = [SimpleNamespace(strings=lambda key: [], name='cpu-map')]
+        for addr in reversed(range(0, 0x800, 0x100)):
+            entries.append(SimpleNamespace(name=f'cpu@{addr:x}', strings=lambda key: ['cpu'],
+                                           enabled=lambda a=addr: a not in disabled, address=addr))
+        root = SimpleNamespace(children=[SimpleNamespace(name='cpus', children=entries)])
+        return SimpleNamespace(read_fdt=lambda blob: root, registers=lambda cpu: [(cpu.address, 0)],
+                               node=self.node, Error=RuntimeError)
+
+    def test_both_layouts_preserve_every_other_byte(self):
+        for src in (0x200, 0x300):
+            for dest, disabled in ((0x200, {0x100, 0x300}), (0x300, {0x100, 0x200})):
+                with self.subTest(src=src, dest=dest):
+                    dt = self.framework(disabled)
+                    output, report = pack.project_device_cpus(self.adt(src), b'live', dt)
+                    self.assertEqual(output, self.adt(dest))
+                    self.assertEqual(report['mpidrs'], [0, dest, 0x400, 0x500, 0x600, 0x700])
+                    self.assertEqual(report['before_mpidrs'][1], src)
+                    self.assertEqual(report['source_sha256'], pack.sha(b'live'))
+
+    def test_unselected_missing_and_unknown_cpus_are_refused(self):
+        for disabled in (set(), {0x100, 0x200, 0x300}, {0x200, 0x300}):
+            with self.subTest(disabled=disabled), self.assertRaisesRegex(ValueError, 'target device FDT'):
+                pack.project_device_cpus(self.adt(0x300), b'live', self.framework(disabled))
+        with self.assertRaisesRegex(ValueError, 'input ADT'):
+            pack.project_device_cpus(self.adt(0x100), b'live', self.framework({0x100, 0x300}))
+
+    def test_optional_cpu_fdt_is_bound_to_manifest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'manifest.json'
+            fdt = path.parent / 'live.dtb'
+            fdt.write_bytes(b'live')
+            record = {'path': fdt.name, 'sha256': pack.sha(b'live')}
+            files = dict.fromkeys(pack.INPUTS, record)
+            manifest = dict(schema_version=1, profile=pack.LOCK['os_profile'], framework=temp,
+                            boot_args='native-source-storage=1 native-ufs-root=1', files=files)
+
+            def check():
+                path.write_bytes(json.dumps(manifest).encode())
+                return pack.checked_inputs(path, pack.sha(path.read_bytes()))[1]
+
+            with patch.object(pack, 'check_baseline_pair'):
+                self.assertNotIn('cpu_device_fdt', check())
+                files['cpu_device_fdt'] = record
+                self.assertEqual(check()['cpu_device_fdt'], fdt.resolve())
+                files['cpu_device_fdt'] = dict(record, sha256='0' * 64)
+                with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch: cpu_device_fdt'):
+                    check()
 
 
 class PackagingBoundaries(unittest.TestCase):

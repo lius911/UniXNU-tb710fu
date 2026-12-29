@@ -4,12 +4,51 @@ Target: Lenovo TB710FU (SM8650Q-AB), macOS 27.3 `26C5035r`, XNU `12377.121.6`,
 arm64e. Subsystem: Novatek NT36532 digitizer on QUPv3 GENI SPI4, plus the PON
 power key, the PON RESIN volume-down key and the PM8550 GPIO6 volume-up key.
 
-This document records what the port is, which pinned file each hardware fact
-comes from, how it is switched on in stages, what the host tests actually
-prove, and what still has to be wired in and measured. **Nothing in this
-subsystem has run on hardware.** The archive has not even been compiled here:
-the build recipe needs the supported macOS runner with `xcrun` and the minimal
-XNU build tree. Everything below that is claimed as passing is a host claim.
+## Current keyboard and pen paths
+
+The driver keeps the physical keyboard and trackpad independent of the
+on-screen keyboard. A HID instance number selects a device in the input
+driver. A report ID selects a payload within a device.
+
+| Endpoint | Instance | Reports |
+| --- | ---: | --- |
+| Pogo keyboard | 3 | 9-byte input and Caps Lock LED output |
+| Pogo trackpad | 10 | MTCompactV7 |
+| On-screen keyboard | 11 | Product `0x0008`, report 3 for six-key rollover and report 4 for consumer controls |
+
+The screen endpoint publishes `OPD2515 Virtual Keyboard` on the device and
+its HID interfaces. This is the product string the existing desktop bridge
+excludes before counting external keyboards. The separate lock-screen
+check also recognizes the `Virtual` transport. The keyboard retains its
+own `0x17ef:0x0008` identity. With the cover detached, check that the
+screen keyboard can still open automatically.
+
+The control interface still takes Feature report 7. The screen keyboard
+has its own report buffer and worker. A failed release is retried before
+another press. Held keys expire after three seconds and inactive direct
+touch regions after six. Holding both volume keys for 1.2 seconds requests
+Accessibility Shortcuts via the screen keyboard. Disable it with
+`tb710fu-accessibility-keys=0` if needed. Sleep and intervening activity
+cancel a pending shortcut.
+
+The stylus retains its 8191 pressure maximum. Count raw contacts, accepted
+HID reports and window events separately. A successful submission to HID
+does not establish that an application saw a click.
+
+Run `python3 scripts/run-host-tests.py` for the simulated routes, retry
+cases and report formats. On a device with the matching Pogo accessory,
+check hotplug, Caps Lock, a held physical key while the screen keyboard
+types and releases, trackpad gestures, sleep and reconnect. Verify the
+Globe press and release separately on the screen keyboard. These hardware
+checks remain open. See [rear torch checks](TB710FU_CAMERA.md) for the
+light controlled through the same input driver.
+
+## Original bring-up notes
+
+The following notes describe the initial NT36532 and physical-key port.
+The archive and merge checklist below record its original host-only stage.
+For the active wiring see `board.toml`, `package/Macos27Services.cpp` and
+`scripts/build-tb710fu-input.py`.
 
 ## Deliverables
 

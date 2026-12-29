@@ -27,6 +27,8 @@ struct Tb710fuBtVscShim {
     uint8_t rxBuf[1024];
     size_t rxHead;
     size_t rxLen;
+    uint8_t deferredRx[64];
+    size_t deferredRxLen;
 
     struct RxFramer {
         uint8_t hdr[7];
@@ -34,6 +36,7 @@ struct Tb710fuBtVscShim {
         size_t total;
         bool patchCmdMask;
     } rxFramer;
+    bool droppingTail;
     bool cmdMaskPatched;
 
     static constexpr size_t kMaxLeConns = 8u;
@@ -46,11 +49,16 @@ struct Tb710fuBtVscShim {
         uint8_t curTxPhy;
         uint8_t curRxPhy;
         bool phyReqPending;
+        uint8_t readySeen;          // 1 = 0x3e/0x07 synthesized, 2 = 0x3e/0x0c synthesized
         uint64_t phyReqDeadlineNs;
     } leConns[kMaxLeConns];
     uint64_t curTimeNs;
     uint16_t lastSetPhyHandle;
     bool lastSetPhyPendingStatus;
+    uint8_t leFeatures[8];          // LE Read Local Supported Features (0x2003) return parameters
+    bool hasLeFeatures;
+    uint32_t leReadySynth;          // link-ready events injected after 0x3e/0x04
+    uint32_t leAclPbFixed;          // LE ACL TX packets normalized from PB=0b10 to PB=0b00
 
     uint32_t vscCount;
     uint32_t vscUnique;
@@ -128,9 +136,15 @@ struct Tb710fuBtVscShim {
         txReady = false;
         rxHead = 0;
         rxLen = 0;
+        deferredRxLen = 0;
         rxFramer = {};
+        droppingTail = false;
         clearLeConns();
         hasRandomAddress = false;
+        hasLeFeatures = false;
+        leReadySynth = 0;
+        leAclPbFixed = 0;
+        for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
         leSanitizedCount = 0;
         scanEnableLogs = 0;
         lastScanEnable = 0xff;
@@ -147,6 +161,24 @@ struct Tb710fuBtVscShim {
         peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
         peerAddrKind = 0;
         evCapLen = 0;
+    }
+
+    // Closing the TTY does not reset GENI. Preserve only the wire parser
+    // until the old packet ends, even across another immediate reopen.
+    void changeTtySession() {
+        const RxFramer inFlight = rxFramer;
+        reset();
+        if (inFlight.pos) {
+            rxFramer = inFlight;
+            droppingTail = true;
+        }
+    }
+
+    bool discardPreviousByte(uint8_t b) {
+        if (!droppingTail) return false;
+        (void)filterRxByte(rxFramer, b, false);
+        droppingTail = rxFramer.pos != 0;
+        return true;
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
@@ -192,9 +224,21 @@ struct Tb710fuBtVscShim {
                 ++leSanitizedCount;
             }
         } else if (opcode == 0x2001u && plen == 8u) {
-            /* Ensure LE PHY Update Complete (bit 11 = 0x0800) stays enabled so WCN7850
-             * always delivers 0x3e/0x0c events for native LE 2M PHY negotiation. */
-            params[1] = uint8_t(params[1] | 0x08u);
+            /* The controller silently drops Controller->Host LE ACL data when the host enables
+             * BT 5.4 PAwR (bit 40) on a controller that does not support it. Mask it unless the
+             * local LE features (0x2003) report PAwR advertiser/scanner support. */
+            if (!hasLeFeatures || (leFeatures[5] & 0x18u) == 0u) {
+                params[5] = uint8_t(params[5] & ~0x01u);
+            }
+            /* Enable the events the link-ready completion relies on, but only when the
+             * controller reports the matching feature. */
+            if ((params[0] & 0x01u) != 0u) {
+                if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
+                if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
+            }
+            if ((params[0] & 0x02u) != 0u && hasLeFeatures && (leFeatures[1] & 0x10u) != 0u) {
+                params[1] = uint8_t(params[1] | 0x10u);
+            }
             if (lePhyLogs < 16u) {
                 ++lePhyLogs;
                 printf("TB710FU BT shim: 0x2001 LE_Set_Event_Mask=%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -286,14 +330,19 @@ struct Tb710fuBtVscShim {
         if (event == 0x0eu && len >= 7u && ev[6] == 0) {
             const uint16_t op = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
             if (op == 0x2005u) hasRandomAddress = true;
+            if (op == 0x2003u && len >= 15u) {
+                for (unsigned i = 0; i < 8u; ++i) leFeatures[i] = ev[7u + i];
+                hasLeFeatures = true;
+            }
             if (op == 0x0c03u) {
                 hasRandomAddress = false;
+                hasLeFeatures = false;
                 clearLeConns();
             }
         }
         if (event == 0x05u && len >= 7u && ev[3] == 0x00u) {
             /* Disconnection Complete: status, handle(2), reason */
-            const uint16_t handle = uint16_t(ev[4]) | (uint16_t(ev[5]) << 8);
+            const uint16_t handle = (uint16_t(ev[4]) | (uint16_t(ev[5]) << 8)) & 0x0fffu;
             dropLeConn(handle);
         }
         if (event == 0x03u && len >= 14u) {
@@ -315,7 +364,7 @@ struct Tb710fuBtVscShim {
                 peerAddrKind = 1u;
                 for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[9u + i];
                 if (ev[4] == 0x00u) {
-                    const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                    const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                     dropLeConn(handle);
                     (void)findLeConn(handle, true);
                 }
@@ -338,24 +387,62 @@ struct Tb710fuBtVscShim {
                 }
             } else if (sub == 0x04u && len >= 15u) {
                 /* LE Read Remote Features Complete: status, handle(2), features(8) */
-                const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                 if (ev[4] == 0x00u) {
                     LeConnState *c = findLeConn(handle, true);
                     if (c) {
                         c->remoteFeatKnown = true;
                         c->remoteSupports2m = (ev[8] & 0x01u) != 0u;
+                        const uint8_t lo = uint8_t(handle & 0xffu);
+                        const uint8_t hi = uint8_t((handle >> 8) & 0x0fu);
+                        /* bluetoothd parks a passive LE link in LE_READY_WAIT_FOR_LENGTH or
+                         * LE_READY_WAIT_FOR_PHY when the peer advertises DLE (feat0 & 0x20) or
+                         * 2M PHY (feat1 & 0x01) but never sends 0x3e/0x07 / 0x3e/0x0c. Queue
+                         * both in deferredRx so the caller flushes them strictly after the
+                         * 0x3e/0x04 frame has been enqueued at an H4 frame boundary. */
+                        if ((ev[7] & 0x20u) != 0u &&
+                            (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) &&
+                            (c->readySeen & 0x01u) == 0u) {
+                            const uint8_t lenEv[14] = {
+                                0x04u, 0x3eu, 0x0bu, 0x07u, lo, hi,
+                                0x1bu, 0x00u, 0x48u, 0x01u,
+                                0x1bu, 0x00u, 0x48u, 0x01u,
+                            };
+                            if (enqueueDeferredRx(lenEv, sizeof(lenEv))) {
+                                c->readySeen |= 0x01u;
+                                ++leReadySynth;
+                            }
+                        }
+                        if ((ev[8] & 0x01u) != 0u &&
+                            (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) &&
+                            (c->readySeen & 0x02u) == 0u) {
+                            const uint8_t phyEv[9] = {
+                                0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u, lo, hi,
+                                0x01u, 0x01u,
+                            };
+                            if (enqueueDeferredRx(phyEv, sizeof(phyEv))) {
+                                c->readySeen |= 0x02u;
+                                ++leReadySynth;
+                            }
+                        }
                     }
                 }
                 if (lePhyLogs < 16u) {
                     ++lePhyLogs;
-                    printf("TB710FU BT: le remote features status=0x%02x handle=0x%04x f0=0x%02x f1=0x%02x\n",
-                           ev[4], handle, ev[7], ev[8]);
+                    printf("TB710FU BT: le remote features status=0x%02x handle=0x%04x f0=0x%02x f1=0x%02x ready=%u\n",
+                           ev[4], handle, ev[7], ev[8], leReadySynth);
                 }
+            } else if (sub == 0x07u && len >= 14u) {
+                /* LE Data Length Change: handle(2), max_tx_octets(2), max_tx_time(2), max_rx_octets(2), max_rx_time(2) */
+                const uint16_t handle = (uint16_t(ev[4]) | (uint16_t(ev[5]) << 8)) & 0x0fffu;
+                LeConnState *c = findLeConn(handle, true);
+                if (c) c->readySeen |= 0x01u;
             } else if (sub == 0x0cu && len >= 9u) {
                 /* LE PHY Update Complete: status, handle(2), tx_phy, rx_phy */
-                const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                 LeConnState *c = findLeConn(handle, true);
                 if (c) {
+                    c->readySeen |= 0x02u;
                     c->phyReqPending = false;
                     if (ev[4] == 0x00u) {
                         if (ev[7] != 0u) c->curTxPhy = ev[7];
@@ -374,7 +461,7 @@ struct Tb710fuBtVscShim {
                 peerAddrKind = 1u;
                 for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[9u + i];
                 if (ev[4] == 0x00u) {
-                    const uint16_t handle = uint16_t(ev[5]) | (uint16_t(ev[6]) << 8);
+                    const uint16_t handle = (uint16_t(ev[5]) | (uint16_t(ev[6]) << 8)) & 0x0fffu;
                     dropLeConn(handle);
                     (void)findLeConn(handle, true);
                 }
@@ -437,8 +524,9 @@ struct Tb710fuBtVscShim {
     // the state the reconnect window left behind.
     void printSummary() const {
         printf("TB710FU BT: reconnect summary scan=0x%02x page_scan=0x%02x adv=%u classic_conn=%u conn_req=%u "
-               "le_conn=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, (unsigned)lastScanEnable,
-               leAdvReports, classicConnects, connRequests, leConnects, vscCount, leSanitizedCount);
+               "le_conn=%u ready=%u pb_fix=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, (unsigned)lastScanEnable,
+               leAdvReports, classicConnects, connRequests, leConnects, leReadySynth, leAclPbFixed, vscCount,
+               leSanitizedCount);
     }
 
     uint8_t filterRxByte(RxFramer &f, uint8_t b, bool logPatch) {
@@ -565,6 +653,21 @@ struct Tb710fuBtVscShim {
     }
 
     size_t rxSpace() const { return sizeof(rxBuf) - rxLen; }
+
+    bool enqueueDeferredRx(const uint8_t *data, size_t len) {
+        if (len > sizeof(deferredRx) - deferredRxLen) return false;
+        for (size_t i = 0; i < len; ++i)
+            deferredRx[deferredRxLen + i] = data[i];
+        deferredRxLen += len;
+        return true;
+    }
+
+    bool flushDeferredRx() {
+        if (!deferredRxLen || rxFramer.pos != 0) return false;
+        if (!enqueueRx(deferredRx, deferredRxLen)) return false;
+        deferredRxLen = 0;
+        return true;
+    }
 
     bool enqueueRx(const uint8_t *data, size_t len) {
         if (len > rxSpace()) return false;
@@ -736,11 +839,30 @@ struct Tb710fuBtVscShim {
                     return 0;
                 }
                 sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+            } else if (!txStreamChunk && txBuf[0] == 0x02u && txNeed >= 5u) {
+                /* Host-to-controller ACL on an LE-U link allows PB = 0b00 (first) or
+                 * 0b01 (continuation), never PB = 0b10. bluetoothd uses 0b10, which the
+                 * WCN7850 silently drops; normalize it so ATT MTU and GATT service
+                 * discovery complete. */
+                const uint16_t handle = uint16_t(txBuf[1]) | (uint16_t(txBuf[2] & 0x0fu) << 8);
+                if (findLeConn(handle, false) && (txBuf[2] & 0x30u) == 0x20u) {
+                    txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
+                    ++leAclPbFixed;
+                    if (leAclPbFixed <= 8u) {
+                        printf("TB710FU BT shim: normalized LE ACL TX PB 0b10->0b00 handle=0x%04x (#%u)\n",
+                               handle, leAclPbFixed);
+                    }
+                }
             }
             txReady = true;
             return 1;
         }
         return 0;
+    }
+
+    // GENI returns a byte count for a successful nonempty UART write.
+    static bool commandWritten(int result, size_t expected) {
+        return result > 0 && size_t(result) == expected;
     }
 
     void consumeForwarded() {

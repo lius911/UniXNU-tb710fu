@@ -7,6 +7,7 @@
 #define TB710FU_INPUT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -71,9 +72,22 @@ void tb710fu_double_tap_wake_set(int enabled);
 int tb710fu_no_sleep_get(void);
 void tb710fu_no_sleep_set(int enabled);
 
-/* Active stylus (Lenovo Tab Pen Plus) enable (0/1). */
+/* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
+uint32_t tb710fu_pen_activity(void);
+uint32_t tb710fu_pen_dock_state(void);
+/* Cached telemetry only. No extra hardware polling or coordinates. */
+int tb710fu_pen_hall_status(uint64_t now_ms, int *age_ms);
+size_t tb710fu_torch_status(char *dst, size_t capacity);
+size_t tb710fu_pen_status(char *dst, size_t capacity);
+size_t tb710fu_touch_status(char *dst, size_t capacity);
 void tb710fu_pen_set(int enabled);
+int tb710fu_pen_pairing_get(void);
+void tb710fu_pen_pairing_set(int searching);
+void tb710fu_pen_dock_init(void);
+void tb710fu_pen_dock_poll(uint64_t now_ms);
+void tb710fu_pen_dock_suspend(int sleeping);
+void tb710fu_pen_dock_off(void);
 
 /* Original 3-pin Pogo keyboard/touchpad enable (0/1) and plug state. */
 int tb710fu_pogo_get(void);

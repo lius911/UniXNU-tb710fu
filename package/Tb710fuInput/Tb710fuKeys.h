@@ -23,6 +23,7 @@
 #define TB710FU_KEY_SAMPLE_VOLUME_DOWN (1u << 1)
 #define TB710FU_KEY_SAMPLE_VOLUME_UP   (1u << 2)
 #define TB710FU_KEY_SAMPLE_COUNT       3u
+#define TB710FU_KEY_VOLUP_UNAVAILABLE  (1u << TB710FU_KEY_SAMPLE_COUNT)
 
 struct tb710fu_keys {
     int pon_apid;
@@ -43,8 +44,9 @@ struct tb710fu_key_filter {
  * peripheral is absent and 1/2 for an unusable arbiter layout. */
 int tb710fu_keys_open(const struct tb710fu_spmi *spmi, struct tb710fu_keys *keys);
 
-/* Raw pressed set as TB710FU_KEY_SAMPLE_* bits. 0 on success; on a read error
- * nothing is reported pressed so a bus fault cannot synthesize a key. */
+/* A PON read error rejects the poll. On GPIO failure the sample retains
+ * the PON bits and marks volume up unavailable for tb710fu_key_filter_step.
+ * Pass the complete sample to the filter before reporting its stable keys. */
 int tb710fu_keys_sample(const struct tb710fu_spmi *spmi, const struct tb710fu_keys *keys,
                         uint8_t *pressed);
 

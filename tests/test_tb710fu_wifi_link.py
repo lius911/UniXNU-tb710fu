@@ -1,0 +1,299 @@
+"""Exercise primary interface publication, link updates and worker notifications."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = ROOT / "drivers/Ath12kWifi"
+
+IDLE_HARNESS = r"""
+#include <cassert>
+#include <cstdint>
+using event_t = void *;
+using wait_result_t = int;
+enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
+       kMillisecondScale };
+uint64_t gWifiIdleEvent;
+uint32_t gSleepGeneration;
+unsigned blocked, cleared;
+bool wakeDuringRegistration;
+void wifiIdleWake();
+void thread_wakeup(event_t e) { assert(e == &gWifiIdleEvent); }
+int current_thread() { return 1; }
+int assert_wait_timeout(event_t e, int, unsigned ms, int) {
+  assert(e == &gWifiIdleEvent && (ms == 5 || ms == 100));
+  if (wakeDuringRegistration) wifiIdleWake();
+  return THREAD_WAITING;
+}
+void clear_wait(int, int) { ++cleared; }
+void thread_block(int) { ++blocked; }
+"""
+
+
+class WifiLink(unittest.TestCase):
+    def test_primary_station_properties_and_late_attach(self):
+        net = (ROOT / "package/Tb710fuWifi/Tb710fuWifiNet.cpp").read_text()
+        self.run_cpp([r"""
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+using IOOptionBits = unsigned;
+using IOReturn = int;
+using ifnet_t = void *;
+constexpr int kIOReturnSuccess = 0, gIODTPlane = 9;
+enum { TB710FU_WIFI_SET_SUBTYPE_VA, IFNET_SUBFAMILY_WIFI, kIfaceSlotAttachDLL,
+       kIfaceSlotGetNamePrefix, kIfaceSlotGetUnitNumber, kIfaceSlotGetIfnet };
+struct IORegistryEntry {
+    unsigned writes = 0, releases = 0;
+    uint8_t bytes[6]{};
+    static IORegistryEntry *fromPath(const char *path, int plane);
+    bool getProperty(const char *k) { assert(!strcmp(k, "mac-address-wifi0")); return writes; }
+    void setProperty(const char *k, void *p, unsigned n) {
+        assert(!getProperty(k) && n == 6); ++writes; memcpy(bytes, p, n);
+    }
+    void release() { ++releases; }
+} chosen;
+IORegistryEntry *IORegistryEntry::fromPath(const char *p, int plane) {
+    assert(!strcmp(p, "/chosen") && plane == gIODTPlane); return &chosen;
+}
+struct IOService {
+    bool builtin{}, primary{};
+    void setProperty(const char *k, const char *) { assert(!strcmp(k, "IOInterfaceName")); }
+    void setProperty(const char *k, bool v) {
+        if (!strcmp(k, "IOBuiltin")) builtin = v;
+        if (!strcmp(k, "IOPrimaryInterface")) primary = v;
+    }
+} iface;
+struct Tb710fuWifiNetObj { void *iface; bool enabled; } controller{&iface, true};
+auto *gActiveController = &controller;
+uint8_t gRadioMac[6];
+bool gHasRadioMac, gWifiLinkUp;
+int starts, quality, status;
+uint16_t unit;
+void tb710fu_wifi_net_start() { ++starts; }
+constexpr int IFF_RUNNING = 64;
+bool held;
+bool *gBsdLinkLock = &held;
+void IOLockLock(bool *lock) { assert(!*lock); *lock = true; }
+void IOLockUnlock(bool *lock) { assert(*lock); *lock = false; }
+int ifnet_flags(ifnet_t) { return gWifiLinkUp ? IFF_RUNNING : 0; }
+int ifnet_set_flags(ifnet_t, int, int) { assert(false); return 0; }
+int ifnet_link_quality(ifnet_t) { assert(held); return quality; }
+int ifnet_set_link_quality(ifnet_t p, int q) { assert(p == &iface); quality = q; return 0; }
+template<class F> F familyFunc(int) { return [](void *, uint32_t) { return true; }; }
+template<class F> F ifaceSlot(int s) {
+    switch (s) {
+    case kIfaceSlotAttachDLL: return reinterpret_cast<F>(+[](void *, unsigned, void *) { return status; });
+    case kIfaceSlotGetNamePrefix: return reinterpret_cast<F>(+[](const void *) { return "en"; });
+    case kIfaceSlotGetUnitNumber: return reinterpret_cast<F>(+[](const void *) { return unit; });
+    default: assert(s == kIfaceSlotGetIfnet); return reinterpret_cast<F>(+[](const void *) -> void * { return &iface; });
+    }
+}
+""", net[net.index("static void syncBsdLink("):net.index("void *wifi_createInterface(")],
+            net[net.index('extern "C" void tb710fu_wifi_net_start_mac('):
+                net.index('extern "C" void tb710fu_wifi_net_set_link(')], r"""
+int main() {
+    uint8_t station[6]{};
+    tb710fu_wifi_net_start_mac(nullptr);
+    tb710fu_wifi_net_start_mac(station);
+    station[0] = 1;
+    tb710fu_wifi_net_start_mac(station);
+    assert(!chosen.writes);
+    station[0] = 2; station[5] = 7;
+    tb710fu_wifi_net_start_mac(station);
+    assert(gHasRadioMac && !memcmp(station, chosen.bytes, 6));
+    station[5] = 8;
+    tb710fu_wifi_net_start_mac(station);
+    assert(starts == 5 && chosen.writes == 1 && chosen.releases == 2 && chosen.bytes[5] == 7);
+    status = -1;
+    assert(iface_attachToDataLinkLayer(&iface, 0, nullptr) == -1 && !iface.primary);
+    status = 0; unit = 1;
+    assert(!iface_attachToDataLinkLayer(&iface, 0, nullptr) && !iface.primary && !quality);
+    unit = 0; gWifiLinkUp = true;
+    assert(!iface_attachToDataLinkLayer(&iface, 0, nullptr));
+    assert(iface.builtin && iface.primary && quality == 100);
+    gWifiLinkUp = false;
+    assert(!iface_attachToDataLinkLayer(&iface, 0, nullptr) && quality == -2);
+}
+"""])
+
+    def test_link_quality_on_disconnect_and_reenable(self):
+        net = (ROOT / "package/Tb710fuWifi/Tb710fuWifiNet.cpp").read_text()
+        self.run_cpp([
+            r"""
+#include <assert.h>
+#include <stdint.h>
+using ifnet_t = void *;
+using IOReturn = int;
+constexpr int kIOReturnSuccess = 0;
+constexpr unsigned kSlotSetLinkStatus = 310, kIfaceSlotGetIfnet = 307;
+constexpr uint32_t kIONetworkLinkValid = 1, kIONetworkLinkActive = 2;
+struct Tb710fuWifiNetObj { void *iface; void *medium; bool enabled; };
+static int iface, medium, network;
+static Tb710fuWifiNetObj controller{&iface, &medium, false};
+static auto *gActiveController = &controller;
+static bool gLiveFamilyVtable = true, gLiveIfaceVtable = true, gWifiLinkUp;
+static uint64_t gWifiLinkBaud;
+static unsigned links, reports;
+static uint32_t flags;
+constexpr int IFF_RUNNING = 64;
+static bool held, failQuality;
+static bool *gBsdLinkLock = &held;
+static int quality = -1, bsdFlags, flagWrites;
+void IOLockLock(bool *lock) { assert(!*lock); *lock = true; }
+void IOLockUnlock(bool *lock) { assert(*lock); *lock = false; }
+int ifnet_flags(ifnet_t) { assert(held); return bsdFlags; }
+int ifnet_set_flags(ifnet_t, int bits, int mask) {
+    assert(held && mask == IFF_RUNNING);
+    ++flagWrites; bsdFlags = (bsdFlags & ~mask) | bits; return 0;
+}
+int ifnet_link_quality(ifnet_t) { assert(held); return quality; }
+static bool set_link(void *obj, uint32_t value, const void *, uint64_t, void *) {
+    assert(obj == &controller);
+    flags = value;
+    ++links;
+    return true;
+}
+static ifnet_t get_ifnet(const void *obj) {
+    assert(obj == &iface);
+    return &network;
+}
+template<class Fn> Fn familySlot(unsigned slot) {
+    assert(slot == kSlotSetLinkStatus);
+    return set_link;
+}
+template<class Fn> Fn ifaceSlot(unsigned slot) {
+    assert(slot == kIfaceSlotGetIfnet);
+    return get_ifnet;
+}
+static int ifnet_set_link_quality(ifnet_t ifp, int value) {
+    assert(held && ifp == &network);
+    if (failQuality) return 6; // ENXIO until BSD attachment completes.
+    quality = value;
+    ++reports;
+    return 0;
+}
+""",
+            net[net.index("static void syncBsdLink("):net.index("static void publishWifiAddress(")],
+            net[net.index("void applyLink("):net.index("uint32_t wifi_outputPacket(")],
+            net[net.index('extern "C" void tb710fu_wifi_net_set_link('):
+                net.index('extern "C" void tb710fu_wifi_net_rx(')],
+            net[net.index('extern "C" void sheng_ethernet_wifi_link('):
+                net.index('extern "C" ifnet_t sheng_ethernet_ifnet(')],
+            r"""
+static void expect(unsigned count, bool active, unsigned qualityWrites = 0) {
+    assert(links == count && reports == (qualityWrites ? qualityWrites : count));
+    assert(!held && bool(bsdFlags & IFF_RUNNING) == active);
+    assert(flags & kIONetworkLinkValid);
+    assert(bool(flags & kIONetworkLinkActive) == active);
+    // XNU's minimally viable through good range, without choosing an RSSI tier.
+    assert(active ? (quality >= 20 && quality <= 100) : quality == -2);
+}
+int main() {
+    wifi_enable(&controller, nullptr);
+    expect(1, false);
+    sheng_ethernet_wifi_link(true);
+    expect(2, true);
+    sheng_ethernet_wifi_link(false);
+    expect(3, false);
+    tb710fu_wifi_net_set_link(1, 0);
+    expect(4, true);
+    wifi_disable(&controller, nullptr);
+    expect(5, false);
+    wifi_enable(&controller, nullptr);
+    expect(6, true);
+    wifi_disable(&controller, nullptr);
+    expect(7, false);
+    sheng_ethernet_wifi_link(false);
+    expect(7, false);
+    wifi_enable(&controller, nullptr);
+    expect(8, false, 7); // Re-enable while down, quality already OFF.
+    sheng_ethernet_wifi_link(true);
+    expect(9, true, 8);
+    const int initialWrites = flagWrites;
+    quality = -1; failQuality = true;
+    tb710fu_wifi_sync_bsd_link(&network);
+    assert(quality == -1 && reports == 8);
+    failQuality = false;
+    tb710fu_wifi_sync_bsd_link(&network);
+    assert(quality == 100 && reports == 9 && flagWrites == initialWrites);
+    bsdFlags = 1;
+    tb710fu_wifi_sync_bsd_link(&network);
+    tb710fu_wifi_sync_bsd_link(&network);
+    assert(bsdFlags == (IFF_RUNNING | 1) && flagWrites == initialWrites + 1);
+    assert(reports == 9 && links == 9 && !held);
+}
+""",
+        ])
+
+    def test_pending_query_crosses_driver_symbol_boundary(self):
+        # The kernel side calls this name directly. The Ath12k build renames
+        # every external definition that is absent from the keep set.
+        api = "int nw_wifi_scan_pending(void)"
+        self.assertIn(api + ";", (MODULE / "include/nw_abi.h").read_text())
+        body = (MODULE / "src/nw_mainline.c").read_text().split(api + " {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(body.index("lx_shared_spin_lock"), body.index("scan_waiting || scan_ack_pending"))
+        self.assertLess(body.index("scan_ack_pending"), body.index("lx_shared_spin_unlock"))
+        keep = (ROOT / "scripts/build-tb710fu-wifi.py").read_text().split("keep = {", 1)[1].split("}", 1)[0]
+        self.assertIn("'_nw_wifi_scan_pending'", keep)
+
+    def test_wake_between_idle_poll_and_wait(self):
+        board = (ROOT / "package/Tb710fuWifi/Tb710fuWifiDriver.cpp").read_text()
+        helpers = board[board.index("void wifiIdleWake(void)\n{"):
+                        board.index("void wifiScanBackoffReset(void)\n{")]
+        worker = board[board.index("uint64_t nextReport = pNow() + 15000ull;"):]
+        # Replay the worker's actual event snapshot and wait around a simulated
+        # idle result. Inject TX before and during XNU wait registration.
+        start = worker.index("for (;;) {") + len("for (;;) {")
+        wait = worker.index("wifiIdleWait(waitMs")
+        park = worker.index("for (;;) {", worker.index("__atomic_store_n(&gSleepAck"))
+        parked_wait = worker.index("wifiIdleWait(100", park)
+        self.run_cpp([
+            IDLE_HARNESS, helpers,
+            "void iteration(bool tx) {",
+            worker[start:worker.index("if (request & 1u)")],
+            "assert(!(request & 1u)); unsigned waitMs = 5; if (tx) wifiIdleWake();",
+            worker[wait:worker.index(";", wait) + 1],
+            "}",
+            # Resume after the standby generation check, just before waiting.
+            "void resume() { const uint32_t request = 1; gSleepGeneration = request;",
+            worker[park:parked_wait],
+            "++gSleepGeneration; wifiIdleWake();",
+            worker[parked_wait:worker.index("}", parked_wait) + 1],
+            "}",
+            r"""
+int main() {
+  iteration(true);
+  assert(!blocked);
+  wakeDuringRegistration = true;
+  unsigned before = cleared;
+  iteration(false);
+  assert(!blocked && cleared == before + 1);
+  wakeDuringRegistration = false;
+  resume();
+  assert(gSleepGeneration == 2 && !blocked);
+  iteration(false);
+  assert(blocked == 1);
+}
+""",
+        ])
+
+    def run_cpp(self, parts, *, as_c=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / ("wifi-wake.c" if as_c else "wifi-wake.cpp")
+            source.write_text("\n".join(parts))
+            binary = source.with_suffix(".exe")
+            language = ["-x", "c", "-std=c11"] if as_c else ["-std=c++17"]
+            subprocess.run([*shlex.split(os.environ.get("CXX", "c++")),
+                            *shlex.split(os.environ.get("CXXFLAGS", "")), *language,
+                            "-I", str(MODULE / "include"), str(source), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

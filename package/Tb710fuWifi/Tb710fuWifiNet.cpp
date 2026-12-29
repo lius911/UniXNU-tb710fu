@@ -6,6 +6,7 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
@@ -19,6 +20,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
+#include <net/if.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <pexpert/pexpert.h>
@@ -35,6 +37,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
 extern "C" void tb710fu_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuWifiNet.cpp");
 extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
+extern "C" int ifnet_link_quality(ifnet_t interface);
 
 #define TB_SIOCSA80211 0x802869c8UL
 #define TB_SIOCGA80211 0xc02869c9UL
@@ -98,12 +101,14 @@ public:
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);
                     result = static_cast<IOReturn>(handler(code, input + kRequestAt, input + kDataAt, length));
                     if (!result && !set) {
+                        // The request selects a scalar. A byte reply can be empty (zero-length SSID).
+                        const bool scalar = length == 0;
                         uint32_t value;
                         memcpy(&value, input + kRequestAt + 20, 4);
                         memcpy(&length, input + kRequestAt + 24, 4);
                         if (length > kDataMax) length = kDataMax;
-                        const void *from = length ? static_cast<const void *>(input + kDataAt) : &value;
-                        const uint32_t bytes = length ? length : 4;
+                        const void *from = scalar ? &value : static_cast<const void *>(input + kDataAt);
+                        const uint32_t bytes = scalar ? 4 : length;
                         if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
                             const uint32_t n = bytes < args->structureOutputDescriptorSize
                                                    ? bytes
@@ -219,6 +224,7 @@ Tb710fuWifiNetObj *volatile gActiveController;
 uint8_t gRadioMac[6];
 bool gHasRadioMac;
 volatile bool gWifiLinkUp;
+IOLock *gBsdLinkLock;
 volatile uint64_t gWifiLinkBaud;
 
 bool canonicalKernelVa(uintptr_t addr)
@@ -347,6 +353,35 @@ IOReturn iface_newUserClient(void *self, task_t owningTask, void *securityID, UI
     return kIOReturnSuccess;
 }
 
+// OnePlus #190: on an 802.11 medium an accurate IFF_RUNNING bit does not
+// imply that the BSD quality update succeeded. Read the current link state
+// inside the same lock on attach, link edges and the existing station tick.
+static void syncBsdLink(Tb710fuWifiNetObj *obj, ifnet_t ifp)
+{
+    if (!obj || !ifp) return;
+    if (gBsdLinkLock) IOLockLock(gBsdLinkLock);
+    const bool up = obj->enabled && gWifiLinkUp;
+    if (((ifnet_flags(ifp) & IFF_RUNNING) != 0) != up)
+        (void)ifnet_set_flags(ifp, up ? IFF_RUNNING : 0, IFF_RUNNING);
+    const int wanted = up ? 100 : -2;
+    if (ifnet_link_quality(ifp) != wanted)
+        (void)ifnet_set_link_quality(ifp, wanted);
+    if (gBsdLinkLock) IOLockUnlock(gBsdLinkLock);
+}
+
+// OPD2515 PR #16: AppleAccount reads this property from the live device
+// tree. Publish only the primary station address reported by our radio.
+// Leave any firmware-supplied address and the network configuration intact.
+static void publishWifiAddress(uint8_t mac[6])
+{
+    if ((mac[0] & 1u) || !(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) return;
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen) return;
+    if (!chosen->getProperty("mac-address-wifi0"))
+        chosen->setProperty("mac-address-wifi0", mac, 6);
+    chosen->release();
+}
+
 IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *parameter)
 {
     typedef bool (*SetSubTypeFn)(void *, uint32_t);
@@ -360,7 +395,20 @@ IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *par
         const uint16_t unit = ifaceSlot<UnitFn>(kIfaceSlotGetUnitNumber)(self);
         char name[16];
         snprintf(name, sizeof(name), "%s%u", prefix ? prefix : "en", (unsigned)unit);
-        reinterpret_cast<IOService *>(self)->setProperty("IOInterfaceName", name);
+        IOService *iface = reinterpret_cast<IOService *>(self);
+        iface->setProperty("IOInterfaceName", name);
+        // IONetworkingFamily can recompute both flags while assigning the unit.
+        if (prefix && unit == 0 && !strcmp(name, "en0")) {
+            iface->setProperty("IOBuiltin", true);
+            iface->setProperty("IOPrimaryInterface", true);
+            // Link state may have arrived before the family assigned an ifnet.
+            // Replay quality without posting a second link transition.
+            Tb710fuWifiNetObj *obj = gActiveController;
+            if (obj && obj->iface == self && obj->enabled) {
+                typedef ifnet_t (*GetIfnetFn)(const void *);
+                syncBsdLink(obj, ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(self));
+            }
+        }
         printf("TB710FU WifiNet: attachToDataLinkLayer %s (IFNET_SUBFAMILY_WIFI)\n", name);
     }
     return result;
@@ -411,7 +459,7 @@ void applyLink(Tb710fuWifiNetObj *obj, bool up)
     if (obj->iface && gLiveIfaceVtable) {
         typedef ifnet_t (*GetIfnetFn)(const void *);
         ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(obj->iface);
-        if (ifp) (void)ifnet_set_link_quality(ifp, up ? 100 : -2);
+        syncBsdLink(obj, ifp);
     }
 }
 
@@ -627,6 +675,7 @@ void wifiNetWorker(void *, wait_result_t)
     }
     if (!resources) { thread_terminate(current_thread()); return; }
     IOService *svc = reinterpret_cast<IOService *>(obj);
+    if (!gBsdLinkLock) gBsdLinkLock = IOLockAlloc();
     if (!svc->init() || !svc->attach(resources) || !svc->start(resources)) {
         printf("TB710FU WifiNet: attach/start failed\n");
         thread_terminate(current_thread());
@@ -656,6 +705,7 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6])
     if (mac) {
         memcpy(gRadioMac, mac, 6);
         gHasRadioMac = true;
+        publishWifiAddress(gRadioMac);
     }
     tb710fu_wifi_net_start();
 }
@@ -697,6 +747,12 @@ extern "C" void sheng_ethernet_wifi_link(bool up)
     gWifiLinkUp = up;
     Tb710fuWifiNetObj *obj = gActiveController;
     if (obj && obj->enabled) applyLink(obj, up);
+}
+
+extern "C" void tb710fu_wifi_sync_bsd_link(ifnet_t ifp)
+{
+    Tb710fuWifiNetObj *obj = gActiveController;
+    if (obj && obj->iface && gBsdLinkLock) syncBsdLink(obj, ifp);
 }
 
 extern "C" ifnet_t sheng_ethernet_ifnet(void)

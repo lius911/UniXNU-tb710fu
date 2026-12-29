@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Adapted from UniXNU/UniXNU-sheng@1108068537d5396edb2c63b2f8c6f5b97b0a4bbc,
-// package/SourceStorage.cpp. This slice starts only authenticated, read-only UFS.
+// package/SourceStorage.cpp. Starts authenticated UFS windows and the Data device.
 // See Tb710fuSourceStorage/README.md for the separate ABI and integration gates.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -15,6 +16,7 @@ extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockS
 extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
 extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 extern "C" IOService *native_ufs_source_create(void);
+extern "C" unsigned native_ufs_store_mode(void);
 extern "C" bool native_source_root_policies_load(void);
 extern "C" volatile uint32_t native_ufs_root_step;
 extern "C" const char *volatile native_ufs_root_failure;
@@ -26,6 +28,29 @@ namespace {
 const OSMetaClass *storageParent;
 IOService *storageDriver;
 uint32_t attempted;
+
+// NativeRamBlock publishes the Data media inside start(), before the persistent
+// overlay is opened on volume selection. Describe the configured transport
+// before publication, just as NativeUfsBlock does for the system windows.
+const char *startDataDisk(IOService *disk, IOService *provider)
+{
+    if (!disk->init()) return "init";
+    if (!disk->attach(provider)) return "attach";
+    if (native_ufs_store_mode() == 2) {
+        OSDictionary *protocol = OSDictionary::withCapacity(2);
+        OSString *location = OSString::withCString(kIOPropertyInternalKey);
+        OSString *type = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        if (protocol && location && type &&
+            protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
+            protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, type)) {
+            disk->setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+        }
+        OSSafeReleaseNULL(type);
+        OSSafeReleaseNULL(location);
+        OSSafeReleaseNULL(protocol);
+    }
+    return disk->start(provider) ? nullptr : "start";
+}
 }
 
 // Synchronous boot-progress checkpoints for the UFS takeover path.
@@ -154,8 +179,7 @@ extern "C" void native_source_storage_start(void)
         TB710FU_SS_STEP("ramdisk-start-begin");
         IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
         if (!disk) panic("TB710FU SourceStorage: cannot allocate NativeRamBlock");
-        const char *rstep = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
-                            !disk->start(provider) ? "start" : nullptr;
+        const char *rstep = startDataDisk(disk, provider);
         if (rstep) panic("TB710FU SourceStorage: NativeRamBlock %s failed", rstep);
         TB710FU_SS_STEP("ramdisk-start-done");
     }

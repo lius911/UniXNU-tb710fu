@@ -4,11 +4,13 @@
 #include "nw_control.h"
 struct net_device;
 struct wiphy;
+struct cfg80211_bss;
 struct nw_cfg80211_observer {
   void (*ready)(struct net_device *dev);
   void (*event)(unsigned operation, int status, const struct nw_control_view *view);
   void (*channels)(struct wiphy *wiphy);
   void (*attempt)(unsigned gen, unsigned mhz, unsigned stage, int result, unsigned match, unsigned skip);
+  void (*associated)(const struct cfg80211_bss *bss);
 };
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *observer);
 void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset_fn)(void));

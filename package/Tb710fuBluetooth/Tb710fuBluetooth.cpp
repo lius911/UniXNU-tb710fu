@@ -1181,14 +1181,18 @@ void btWorker(void *, wait_result_t)
      * with QCA IBS (0xFE sleep / 0xFD wake / 0xFC wake-ack) framing and Broadcom/Apple
      * VSC compatibility shim (0xfc79/0xfc5a/0xfc01/0x0c5a/0x0c5b + LE oat). */
     static Tb710fuBtVscShim gVscShim = {};
+    static uint64_t bridgeSession;
     auto deliverShimRx = [](const uint8_t *p, size_t n) -> size_t {
-        return qbt_transport_receive(p, (uint32_t)n);
+        return qbt_transport_receive_session(bridgeSession, p, (uint32_t)n);
+    };
+    auto takeShimTx = [](uint8_t *p, uint32_t n) -> uint32_t {
+        return qbt_transport_tx_take_session(bridgeSession, p, n);
     };
     static constexpr uint8_t kIbsWakeAck  = 0xfcu;
     static constexpr uint8_t kIbsWakeInd  = 0xfdu;
     static constexpr uint8_t kIbsSleepInd = 0xfeu;
 
-    bool wasActive = false;
+    bool reportedShortWrite = false;
     bool ibsAsleep = false;
     uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
@@ -1199,15 +1203,17 @@ void btWorker(void *, wait_result_t)
     auto processUartRx = [&](bool deliverToTty) -> bool {
         if (deliverToTty) {
             gVscShim.drainRx(deliverShimRx);
-            if (gVscShim.rxSpace() < sizeof(buf)) return false;
+            if (gVscShim.rxSpace() < sizeof(buf) + sizeof(gVscShim.deferredRx)) return false;
         }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
         if (!rxLen) return false;
         uint8_t filtered[256];
         size_t filtLen = 0;
+        bool flushedMidChunk = false;
         for (uint32_t i = 0; i < rxLen; ++i) {
             const uint8_t b = buf[i];
+            if (gVscShim.discardPreviousByte(b)) continue;
             if (gVscShim.rxFramer.pos == 0) {
                 if (b == kIbsSleepInd) {
                     ibsAsleep = true;
@@ -1225,10 +1231,18 @@ void btWorker(void *, wait_result_t)
                 }
             }
             const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
-            if (deliverToTty) filtered[filtLen++] = value;
+            if (deliverToTty) {
+                filtered[filtLen++] = value;
+                if (gVscShim.deferredRxLen && gVscShim.rxFramer.pos == 0) {
+                    (void)gVscShim.enqueueRx(filtered, filtLen);
+                    filtLen = 0;
+                    (void)gVscShim.flushDeferredRx();
+                    flushedMidChunk = true;
+                }
+            }
         }
-        if (deliverToTty && filtLen) {
-            if (rxLogCount < 16u) {
+        if (deliverToTty && (filtLen || flushedMidChunk)) {
+            if (filtLen && rxLogCount < 16u) {
                 ++rxLogCount;
                 btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
                          rxLogCount, (unsigned)filtLen, rrc,
@@ -1238,7 +1252,8 @@ void btWorker(void *, wait_result_t)
                          filtLen > 6 ? filtered[6] : 0u);
             }
             // A short TTY receive leaves the suffix queued, in wire order.
-            (void)gVscShim.enqueueRx(filtered, filtLen);
+            if (filtLen) (void)gVscShim.enqueueRx(filtered, filtLen);
+            (void)gVscShim.flushDeferredRx();
             gVscShim.drainRx(deliverShimRx);
         }
         return true;
@@ -1267,33 +1282,36 @@ void btWorker(void *, wait_result_t)
         // invalidate the wait, including a close/reopen or a new TX command.
         const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
         bool busy = false;
-        const bool active = qbt_transport_active();
-        if (active != wasActive) {
+        const uint64_t session = qbt_transport_session();
+        const bool active = session != 0;
+        if (session != bridgeSession) {
             /* Close out the session that is ending before the shim state is cleared, so a boot log
              * always records what the host asked the radio for and what came back. Without this a
              * reconnect that never happened looks exactly like a reconnect that was never attempted. */
-            if (!active) gVscShim.printSummary();
-            gVscShim.reset();
+            if (bridgeSession) gVscShim.printSummary();
+            gVscShim.changeTtySession();
+            reportedShortWrite = false;
             gVscShim.curTimeNs = nowNs();
             txLogCount = 0;
             rxLogCount = 0;
             idleTicks = 0;
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
-            wasActive = active;
+            bridgeSession = session;
         }
         if (processUartRx(active)) busy = true;
         if (active) {
             gVscShim.curTimeNs = nowNs();
             gVscShim.drainRx(deliverShimRx);
             for (unsigned frames = 0; frames < 8u; ++frames) {
-                const int action = gVscShim.pullFrame(qbt_transport_tx_take);
+                const int action = gVscShim.pullFrame(takeShimTx);
                 if (action == 2) {
                     gVscShim.drainRx(deliverShimRx);
                     busy = true;
                     continue;
                 }
                 if (action == 1) {
-                    if (!ibsEnsureAwake()) break;
+                    // Check again after IBS, which can wait through a complete reopen.
+                    if (!ibsEnsureAwake() || qbt_transport_session() != session) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
                     if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
                         const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
@@ -1307,13 +1325,22 @@ void btWorker(void *, wait_result_t)
                                  txLogCount, (unsigned)gVscShim.txBuf[0], (unsigned)op,
                                  (unsigned)gVscShim.txHave, wrc);
                     }
+                    // A failed transaction may already have sent a prefix.
+                    // Stop this burst without replaying an ambiguous packet.
+                    const bool written = gVscShim.commandWritten(wrc, gVscShim.txHave);
+                    if (!written && !reportedShortWrite) {
+                        btprintf("h4 tx incomplete expected=%u result=%d\n", (unsigned)gVscShim.txHave, wrc);
+                        reportedShortWrite = true;
+                    }
                     gVscShim.consumeForwarded();
                     busy = true;
+                    if (!written) break;
                     continue;
                 }
                 break;
             }
             if (processUartRx(true)) busy = true;
+            if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }

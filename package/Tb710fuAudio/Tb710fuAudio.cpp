@@ -1060,6 +1060,7 @@ void Tb710fuAudioDevice::serviceRing()
                 const bool response = (kind == Tb710fuArPrmDone && answer.opcode == TB710FU_AR_OP_PRM_REQUEST_DONE) ||
                     (kind == Tb710fuArBasicResult && answer.result_opcode == TB710FU_AR_OP_PRM_REQUEST);
                 if (response && !answer.status) micClockReady |= 1u << mi;
+                if (response && answer.status && !micClockRefusal) micClockRefusal = answer.status;
                 micPrmMatched = true;
                 break;
             }
@@ -1111,6 +1112,7 @@ void Tb710fuAudioDevice::serviceRing()
 void Tb710fuAudioDevice::tickOnce()
 {
     const uint64_t now = nowUs();
+    uint32_t reachedStage = Tb710fuAudioOff;
     IOLockLock(stateLock);
     native_tb710fu_audio_stats[1] = (int32_t)options.stage;
     if (link) {
@@ -1136,11 +1138,15 @@ void Tb710fuAudioDevice::tickOnce()
             (void)tb710fu_graph_timeout(&graph, tickNow);
             bool holdForMicHw = false;
             if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare && !graph.waiting && !micHwInitDone) {
-                if (micClockReady == 7u) {
+                const bool queued = micClockTokens[0] && micClockTokens[1] && micClockTokens[2];
+                if (tb710fu_graph_mic_clocks_ready(&graph, tickNow, queued, micClockReady, micClockRefusal)) {
                     initMicHardware();
                     tickNow = nowUs();
                 } else {
                     holdForMicHw = true;
+                    if (graph.step == Tb710fuGraphFailed)
+                        printf("TB710FU audio: mic PRM failed queued=%u ready=0x%x status=0x%x\n",
+                               (unsigned)queued, micClockReady, micClockRefusal);
                 }
             }
             if (!holdForMicHw)
@@ -1169,8 +1175,11 @@ void Tb710fuAudioDevice::tickOnce()
         native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
         native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
         native_tb710fu_audio_stats[14] = (int32_t)graph.read_done;
-        if (graph.step == Tb710fuGraphRunning)
-            stage = graph.config.map_buffer ? Tb710fuAudioStreaming : Tb710fuAudioGraphOpen;
+        if (graph.step == Tb710fuGraphRunning && stage != graph.state) {
+            stage = graph.state;
+            reachedStage = stage;
+            native_tb710fu_audio_stats[0] = (int32_t)stage;
+        }
         if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning) {
             enablePlaybackAmps(tickNow);
             // Fallback in case capture was enabled after graph start.
@@ -1194,7 +1203,8 @@ void Tb710fuAudioDevice::tickOnce()
     micReport[3] = sharedHeader ? __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE) : 0;
     micReport[4] = sharedHeader ? __atomic_load_n(&sharedHeader->fetched, __ATOMIC_ACQUIRE) : 0;
     IOLockUnlock(stateLock);
-    native_tb710fu_audio_stats[0] = (int32_t)stage;
+    // Publish the transition outside the audio locks, after the DSP has answered.
+    if (reachedStage) setProperty("tb710fu-audio-stage", (unsigned long long)reachedStage, 32);
 }
 
 /* ------------------------------------ setup ---------------------------------- */

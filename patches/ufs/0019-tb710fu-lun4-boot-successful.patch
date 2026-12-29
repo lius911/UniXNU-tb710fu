@@ -1,0 +1,147 @@
+Subject: [PATCH] tb710fu: add LUN4 boot_b boot_successful (0x7F) marker in NativeUfs
+
+Allows macOS userspace (after desktop/boot confirmation) to trigger
+NativeUfs::setProperties("MarkBootSuccessful" = true) so ShengUfs
+atomically updates LUN4 primary & backup GPT boot_b attribute byte
+(offset 0x36) to 0x7F (active + priority 3 + tries=7 + boot_successful=1)
+with full EFI PART / CRC32 / single-entry / active-slot validation and
+FUA writes. Idempotent when already 0x7F (zero flash writes).
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 0000000..1111111 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -94,6 +94,7 @@ class NativeUfs : public IOService {
+ public:
+   IOService *probe (IOService *provider, SInt32 *score) override;
+   bool start (IOService *provider) override;
++  IOReturn setProperties (OSObject *properties) override;
+   void stop (IOService *provider) override;
+ };
+ 
+@@ -1934,6 +1935,106 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+ }
+ 
++// Mark Android A/B LUN4 boot_b partition entry as boot_successful (0x7F: active, prio=3, tries=7, successful=1).
++// Strictly validates both primary and backup GPT headers, CRCs, identical entry tables, and active boot_b state.
++// Returns 0 on success (or already 0x7F), positive error code on validation/IO failure.
++extern "C" int native_ufs_mark_boot_b_successful (void)
++{
++  if (!gHost.ready) return 1;
++  static volatile uint32_t gBootBMarkBusy = 0;
++  if (__atomic_exchange_n (&gBootBMarkBusy, 1u, __ATOMIC_ACQ_REL)) return 2;
++
++  auto rd64 = [] (const uint8_t *p) -> uint64_t { uint64_t v = 0; memcpy (&v, p, 8); return v; };
++  int rc = 0;
++  uint8_t *hdr = static_cast<uint8_t *> (IOMalloc (4096));
++  uint8_t *bhdr = static_cast<uint8_t *> (IOMalloc (4096));
++  uint8_t *entries = static_cast<uint8_t *> (IOMalloc (4096 * 4));
++  uint8_t *bEntries = static_cast<uint8_t *> (IOMalloc (4096 * 4));
++  if (!hdr || !bhdr || !entries || !bEntries) { rc = 3; goto out; }
++
++  if (hostRead4k (4, 1, 1, hdr) != kIOReturnSuccess) { rc = 4; goto out; }
++  if (memcmp (hdr, "EFI PART", 8) != 0) { rc = 5; goto out; }
++  {
++    const uint32_t headerBytes = le32 (hdr + 12);
++    const uint64_t myLba = rd64 (hdr + 24);
++    const uint64_t altLba = rd64 (hdr + 32);
++    const uint64_t entriesLba = rd64 (hdr + 72);
++    const uint32_t entryCount = le32 (hdr + 80);
++    const uint32_t entrySize = le32 (hdr + 84);
++    const uint32_t entriesBytes = entryCount * entrySize;
++    const uint32_t blocks = (entriesBytes + 4095u) / 4096u;
++    if (headerBytes != 92 || myLba != 1 || altLba <= 16 || entrySize != 128 ||
++        entryCount == 0 || entryCount > 128 || blocks == 0 || blocks > 4) { rc = 6; goto out; }
++    if (rootCrc32 (hdr, headerBytes, true) != le32 (hdr + 16)) { rc = 7; goto out; }
++    if (hostRead4k (4, entriesLba, blocks, entries) != kIOReturnSuccess) { rc = 8; goto out; }
++    if (rootCrc32 (entries, entriesBytes) != le32 (hdr + 88)) { rc = 9; goto out; }
++
++    if (hostRead4k (4, altLba, 1, bhdr) != kIOReturnSuccess) { rc = 10; goto out; }
++    if (memcmp (bhdr, "EFI PART", 8) != 0) { rc = 11; goto out; }
++    const uint32_t bHeaderBytes = le32 (bhdr + 12);
++    const uint64_t bMyLba = rd64 (bhdr + 24);
++    const uint64_t bAltLba = rd64 (bhdr + 32);
++    const uint64_t bEntriesLba = rd64 (bhdr + 72);
++    const uint32_t bEntryCount = le32 (bhdr + 80);
++    const uint32_t bEntrySize = le32 (bhdr + 84);
++    if (bHeaderBytes != 92 || bMyLba != altLba || bAltLba != 1 ||
++        bEntryCount != entryCount || bEntrySize != 128) { rc = 12; goto out; }
++    if (rootCrc32 (bhdr, bHeaderBytes, true) != le32 (bhdr + 16)) { rc = 13; goto out; }
++    if (hostRead4k (4, bEntriesLba, blocks, bEntries) != kIOReturnSuccess) { rc = 14; goto out; }
++    if (rootCrc32 (bEntries, entriesBytes) != le32 (bhdr + 88)) { rc = 15; goto out; }
++    if (memcmp (entries, bEntries, entriesBytes) != 0) { rc = 16; goto out; }
++
++    int foundIdx = -1;
++    static const char kBootB[6] = { 'b', 'o', 'o', 't', '_', 'b' };
++    for (uint32_t i = 0; i < entryCount; ++i) {
++      const uint8_t *e = entries + i * 128u;
++      if (rd64 (e + 32) == 0) continue;
++      bool match = true;
++      for (unsigned k = 0; k < 6; ++k) {
++        if (e[56 + 2 * k] != static_cast<uint8_t> (kBootB[k]) || e[57 + 2 * k] != 0) {
++          match = false;
++          break;
++        }
++      }
++      if (match && e[56 + 12] == 0 && e[57 + 12] == 0) {
++        if (foundIdx >= 0) { rc = 17; goto out; }
++        foundIdx = static_cast<int> (i);
++      }
++    }
++    if (foundIdx < 0) { rc = 18; goto out; }
++
++    const uint32_t flagOff = static_cast<uint32_t> (foundIdx) * 128u + 54u;
++    const uint8_t oldFlag = entries[flagOff];
++    if (oldFlag == 0x7Fu) {
++      rc = 0;
++      goto out;
++    }
++    if ((oldFlag & 0x07u) != 0x07u) { rc = 19; goto out; }
++
++    entries[flagOff] = 0x7Fu;
++    const uint32_t newEcrc = rootCrc32 (entries, entriesBytes);
++    memcpy (hdr + 88, &newEcrc, 4);
++    memcpy (bhdr + 88, &newEcrc, 4);
++    const uint32_t newHcrc = rootCrc32 (hdr, headerBytes, true);
++    const uint32_t newBhcrc = rootCrc32 (bhdr, bHeaderBytes, true);
++    memcpy (hdr + 16, &newHcrc, 4);
++    memcpy (bhdr + 16, &newBhcrc, 4);
++
++    if (hostWrite4k (4, entriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 20; goto out; }
++    if (hostWrite4k (4, 1, 1, hdr, true) != kIOReturnSuccess) { rc = 21; goto out; }
++    if (hostWrite4k (4, bEntriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 22; goto out; }
++    if (hostWrite4k (4, altLba, 1, bhdr, true) != kIOReturnSuccess) { rc = 23; goto out; }
++    IOLog ("NativeUfs: LUN4 boot_b marked successful (0x%02x -> 0x7f, ecrc=%08x)\n", oldFlag, newEcrc);
++  }
++out:
++  if (bEntries) IOFree (bEntries, 4096 * 4);
++  if (entries) IOFree (entries, 4096 * 4);
++  if (bhdr) IOFree (bhdr, 4096);
++  if (hdr) IOFree (hdr, 4096);
++  __atomic_store_n (&gBootBMarkBusy, 0u, __ATOMIC_RELEASE);
++  return rc;
++}
++
+ // Root window requests, for the log (native_ufs_stats_text): their count, bytes and time from entry to the completion call (the wait
+ // for a bounce buffer, the reads, the block verification and the copy to the caller), and the requests that had to wait for a bounce
+ // buffer with the time they waited.
+@@ -3134,6 +3233,18 @@ bool NativeUfs::startRoot (IOService *provider)
+   return true;
+ }
+ 
++IOReturn NativeUfs::setProperties (OSObject *properties)
++{
++  OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
++  if (dict && dict->getObject ("MarkBootSuccessful") == kOSBooleanTrue) {
++    const int rc = native_ufs_mark_boot_b_successful ();
++    setProperty ("Tb710fuBootBMarkResult", static_cast<uint64_t> (rc), 32);
++    if (rc == 0) setProperty ("Tb710fuBootBSuccessful", kOSBooleanTrue);
++    return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
++  }
++  return IOService::setProperties (properties);
++}
++
+ void NativeUfs::stop (IOService *provider)
+ {
+   fCmdDesc.reset ();

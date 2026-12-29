@@ -28,6 +28,17 @@ flags = ["-O1", "-g", "-pthread", "-DCONFIG_CTRL_IFACE", "-DCONFIG_DRIVER_SHENG"
 for directory in ("out/wpa-src/src", "out/wpa-src/src/utils", "out/wpa-src/wpa_supplicant", "include", "userspace"):
     flags += ["-I", str(root / directory)]
 compiler = commands[0][0]
+policy_source = root / "tests/supplicant_policy_test.c"
+# This fixture includes the frontend to exercise its private CF accessors.
+# Resolve wpa_supplicant/config.h before the unrelated src/utils/config.h.
+policy_objects = [a for a in commands[0] if a.endswith(".o") and
+                  a not in (str(build / "main.o"), str(build / "src/drivers/nw_supplicant_frontend.o"))]
+subprocess.run([compiler, "-I", str(root / "out/wpa-src/wpa_supplicant"), *flags,
+                str(policy_source), *policy_objects, *[a for a in commands[0] if a.startswith(("-L", "-l"))],
+                "-o", str(out / "policy-test")], check=True)
+subprocess.run([str(out / "policy-test")], check=True, timeout=10)
+subprocess.run(["python3", str(root / "tests/supplicant_boot_test.py"), str(out / "policy-test")],
+               check=True, timeout=10)
 subprocess.run([compiler, *flags, "-Dnw_control_client_open=nw_unused_native_open", "-c",
     str(root / "userspace/nw_control_client.c"), "-o", str(out / "client.o")], check=True)
 subprocess.run([compiler, *flags, str(root / "tests/supplicant_test.c"),
@@ -47,6 +58,7 @@ for mode in ("wpa2", "mixed", "open", "wrong", "autoselect", "boot-radio-on", "b
     if result.returncode: raise SystemExit(result.returncode)
     output += result.stdout
 (out / "report.json").write_text(json.dumps({"passed": True, "original_supplicant_sme_and_wpa": True,
+    "policy_test_sha256": hashlib.sha256(policy_source.read_bytes()).hexdigest(),
     "physical_radio_simulated": True, "hardware_verified": False,
     "output": output, "host_build": json.loads((root / "out/wpa-host/report.json").read_text()),
     "test_sha256": hashlib.sha256((root / "tests/supplicant_test.c").read_bytes()).hexdigest()}, indent=2) + "\n")

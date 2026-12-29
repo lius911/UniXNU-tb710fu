@@ -33,3 +33,10 @@
 0043-tb710fu-8gb-wired-budget.patch
 0044-tb710fu-outside-memory-4g-cluster.patch
 0045-tb710fu-csops-entitlements-teamid.patch
+0046-tb710fu-edge-no-premature-ecore-spill.patch
+0047-tb710fu-disable-development-ubsan.patch
+0048-tb710fu-edge-apc1-cluster-pack.patch
+0049-tb710fu-edge-keep-kernel-off-prime.patch
+0050-tb710fu-edge-focal-prime-isolation.patch
+0051-tb710fu-release-fastpath-trims.patch
+0047-tb710fu-locationd-state-deadlock.patch

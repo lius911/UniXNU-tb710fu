@@ -5,6 +5,9 @@
 
 #include "Tb710fuBacklightControl.h"
 #include "Tb710fuInput.h"
+#include "Tb710fuPogoLed.h"
+
+extern int tb710fu_pogo_led_status_snapshot(struct tb710fu_pogo_led_status *out);
 
 static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -125,6 +128,78 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pen_sysctl, "I", "TB710FU active stylus (Tab Pen Plus) enable (0/1)");
 
+static int torch_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[192];
+    const size_t length = tb710fu_torch_status(status, sizeof(status));
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_torch_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, torch_status_sysctl, "A", "TB710FU PM8550 rear torch gate, last request and register target");
+
+static int pen_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[1152];
+    const size_t length = tb710fu_pen_status(status, sizeof(status));
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_status_sysctl, "A", "TB710FU NT36532 pen command, HID and report status");
+
+static int touch_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[512];
+    const size_t length = tb710fu_touch_status(status, sizeof(status));
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_touch_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, touch_status_sysctl, "A", "TB710FU NT36532 native and keyboard contacts, mode and HID delivery");
+
+static int pen_activity_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    uint32_t activity = tb710fu_pen_activity();
+    return SYSCTL_OUT(req, &activity, sizeof(activity));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_activity,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_activity_sysctl, "IU", "TB710FU pen approach sequence and dock state");
+
+static int pen_pairing_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_pen_pairing_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (!err && req->newptr) tb710fu_pen_pairing_set(val != 0);
+    return err;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_pairing,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pen_pairing_sysctl, "I", "TB710FU manual pen discovery request (0=stop, 1=up to 30s)");
+
 static int pogo_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
@@ -153,3 +228,19 @@ static int pogo_attached_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
+
+static int pogo_led_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    struct tb710fu_pogo_led_status status;
+    const int error = tb710fu_pogo_led_status_snapshot(&status);
+    if (error) return error;
+    return SYSCTL_OUT(req, &status, sizeof(status));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_led_status,
+    CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pogo_led_status_sysctl, "S,tb710fu_pogo_led_status",
+    "TB710FU Pogo LED host value, applied value and link/send counters");

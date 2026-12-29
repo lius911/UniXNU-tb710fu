@@ -40,15 +40,27 @@ clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -o "$OUT_DIR/OPDTelemetryBridge.o"
 
 echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardware Monitor app..."
-swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
+control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
+  "$SCRIPT_DIR/TBRotationTransition.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
   "$SCRIPT_DIR/OPDPopoverView.swift" \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
+  "$SCRIPT_DIR/TB710FUAudio.swift" \
+  "$SCRIPT_DIR/TB710FUAudioView.swift" \
+  "$SCRIPT_DIR/TBPenBattery.swift" \
+  "$SCRIPT_DIR/LenovoPenPairing.swift" \
+  "$SCRIPT_DIR/LenovoPenRefresh.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
+  "$SCRIPT_DIR/../OPDPatternGeometry.swift" \
+  "$SCRIPT_DIR/../OPDLockLayout.swift" \
+  "$SCRIPT_DIR/../OPDLockFace.swift" \
+  "$SCRIPT_DIR/../OPDPinSurface.swift" \
+  "$SCRIPT_DIR/../OPDUnlock/Plugin/OPDPatternGridView.swift" \
+  "$SCRIPT_DIR/../OPDLockTrial.swift" \
   "$SCRIPT_DIR/OPDUnlockSettingsView.swift" \
   "$SCRIPT_DIR/ControlWidgetReload.swift" \
   "$SCRIPT_DIR/Keyboard/OPDInputSourceManager.swift" \
@@ -60,13 +72,20 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDLockKeyboard.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
-  -framework ApplicationServices -framework AVFoundation \
-  -Xlinker -lc++ \
-  -o "$APP/Contents/MacOS/OPDTouchControl"
+  -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreBluetooth \
+  -Xlinker -lc++)
+swiftc "${control_args[@]}" -o "$APP/Contents/MacOS/OPDTouchControl"
+if [ "${OPD_TEST_CONTROL_WINDOW:-0}" = 1 ]; then
+  swiftc "${control_args[@]}" -DOPD_WINDOW_HOST_TEST \
+    "$SCRIPT_DIR/../tests/control_window_host.swift" -o "$OUT_DIR/control-window-host"
+  /usr/bin/python3 -B -c 'import subprocess,sys; subprocess.run([sys.argv[1]], check=True, timeout=60)' \
+    "$OUT_DIR/control-window-host"
+fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -99,6 +118,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>手动搜索并连接联想手写笔，或在开启电量显示后读取已连接手写笔的电量和充电状态。</string>
 </dict>
 </plist>
 PLIST
@@ -207,6 +228,7 @@ echo "==> [5/5] Signing appex & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
+cp "$SCRIPT_DIR/../LICENSE.OPPO" "$APP/Contents/Resources/"
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 SIGN_DESC="explicit"
 if [ -z "$SIGN_ID" ]; then

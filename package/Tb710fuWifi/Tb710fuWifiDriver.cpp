@@ -35,6 +35,7 @@
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
 
+#include "Tb710fuWifiAttach.h"
 #include "Tb710fuWifiBoard.h"
 #include "Tb710fuWifiFirmware.h"
 #include "Tb710fuWifiMhi.h"
@@ -49,7 +50,7 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" bool tb710fu_backlight_is_off(void);
-extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
@@ -1315,27 +1316,27 @@ static const uint32_t kWifiScanBackoffMaxMs = 30000;
 
 /* Wake the work loop out of its bounded idle sleep. Safe from any context that
  * may call thread_wakeup (the control channel and Apple80211's tx path both do);
- * no lock is taken, the event word is only used as an address. */
+ * the counter also records wakes that precede wait registration. */
 void wifiIdleWake(void)
 {
     __atomic_fetch_add(&gWifiIdleEvent, 1ull, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWifiIdleEvent);
 }
 
-/* Bounded sleep for the work loop: block until woken or until `ms` elapses.
- * Replaces the unconditional IOSleep(1) so an idle radio stops waking ~1000
- * times per second. The timeout (not a wake) is the normal exit, so a missed
- * wakeup can only ever cost latency, never a stuck thread. */
-static void wifiIdleWait(uint32_t ms)
+/* Sample before checking for work. A wake after the last queue check but
+ * before assert_wait_timeout() must invalidate this iteration's sleep. */
+static uint64_t wifiIdleTicket(void)
+{
+    return __atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE);
+}
+
+static void wifiIdleWait(uint32_t ms, uint64_t ticket)
 {
     if (!ms) return;
-    /* Take the ticket before asserting the wait so a waker that runs in between
-     * leaves the counter changed and we fall through instead of sleeping. */
-    const uint64_t ticket = __atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE);
     const wait_result_t asserted =
         assert_wait_timeout((event_t)&gWifiIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
     if (asserted != THREAD_WAITING) return;
-    if (__atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+    if (wifiIdleTicket() != ticket) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
     }
@@ -1733,15 +1734,21 @@ int stageAth12k(uint32_t mode)
         printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
+    Tb710fuWifiAttach attach = {};
+    uint8_t radioMac[6] = {};
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
+        const uint64_t ticket = wifiIdleTicket();
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         if (request & 1u) {
             sheng_wifi_system_power(false);
             printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request)
-                wifiIdleWait(100);
+            for (;;) {
+                const uint64_t parkedTicket = wifiIdleTicket();
+                if (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request) break;
+                wifiIdleWait(100, parkedTicket);
+            }
             if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
                 sheng_wifi_system_power(true);
                 printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
@@ -1759,8 +1766,8 @@ int stageAth12k(uint32_t mode)
                    st.channels, (unsigned)gMsiCount, (unsigned)gMsiBits);
             if (mode >= 4) {
                 tb710fu_wifi_net_start_mac(st.mac);
-                sheng_wifi_net_start(st.mac);
-                native_tb710fu_wifi_stats[0] = 5;
+                memcpy(radioMac, st.mac, sizeof radioMac);
+                tb710fu_wifi_attach_begin(&attach, pNow());
             }
             const int arc = nw_wifi_control_attach_scanner(&gCtrlSession);
             const int irc = (arc == NW_CONTROL_OK) ? sendCtrlRequest(NW_CONTROL_INFO) : arc;
@@ -1768,6 +1775,18 @@ int stageAth12k(uint32_t mode)
                    arc, (unsigned long long)gCtrlSession, irc);
         }
         const uint64_t now = pNow();
+        // Advance the radio between attempts. A slow network stack must not
+        // stall MHI/firmware events, scans, or the standby acknowledgement.
+        if (tb710fu_wifi_attach_due(&attach, now)) {
+            struct nw_wifi_status radio = {};
+            nw_wifi_status_get(&radio);
+            const bool active = radio.state != NW_STA_OFF && nw_wifi_stats.stage >= 4 &&
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request;
+            if (tb710fu_wifi_attach_step(&attach, now, active, radioMac, sheng_wifi_net_start))
+                printf("TB710FU Wifi: en0 registration delayed, retrying every %u ms\n",
+                       (unsigned)TB_WIFI_ATTACH_SLOW_MS);
+            if (!attach.pending) native_tb710fu_wifi_stats[0] = 5;
+        }
         /* Unassociated scan retry, rate-limited by wifiScanRetryDue(). It is a
          * no-op until the first scan has been armed, and it disarms itself as
          * soon as the station associates or userspace takes the channel. */
@@ -1816,9 +1835,10 @@ int stageAth12k(uint32_t mode)
              * lx_pump(), so a longer board sleep coalesces those raises rather
              * than losing them. */
             if (nw_wifi_stats.stage < 4) waitMs = 1;
+            else if (idle.state != NW_STA_OFF) waitMs = tb710fu_wifi_attach_wait_ms(&attach, now, waitMs);
             /* Never spin faster than the old IOSleep(1) cadence. */
             if (!waitMs) waitMs = 1;
-            wifiIdleWait(waitMs);
+            wifiIdleWait(waitMs, ticket);
         }
         /* busy: fall straight through to the next iteration, exactly as before -
          * the module asked to be called again without sleeping. */
@@ -1988,11 +2008,8 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 
 extern "C" void sheng_wifi_wake(void)
 {
-    /* Apple80211 calls this after queueing a frame (and on disconnect/associate).
-     * The work loop no longer runs at 1 kHz, so it must be told to come back now
-     * rather than after its idle timeout. Purely advisory: if the thread is
-     * already running the extra wakeup is a no-op, and a missed wake can only
-     * delay a frame by one idle period, never wedge the driver. */
+    /* Apple80211 calls this after queueing a frame or changing association.
+     * A running worker will recheck its queues before its next idle sleep. */
     wifiIdleWake();
 }
 

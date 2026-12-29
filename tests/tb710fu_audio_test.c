@@ -1011,6 +1011,40 @@ static void testEngine(void)
     printf("ok   engine: two retries then a timeout\n");
 }
 
+static void testMicClockWait(void)
+{
+    Tb710fuAudioGraph g = {0};
+    g.config.open_capture = 1;
+    g.step = Tb710fuGraphMicPrepare;
+    g.waiting = 1;
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&g, 10, 0, 0, 0), 0, "leave any pending APM command alone");
+    CHECK_EQ(g.step, Tb710fuGraphMicPrepare, "APM timeout policy unchanged");
+    g.waiting = 0;
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&g, 100, 1, 3, 0), 0, "two of three votes cannot start the mic");
+    const uint64_t deadline = 100 + 3u * TB710FU_GRAPH_STEP_MS * 1000u;
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&g, deadline - 1, 1, 3, 0), 0, "still waiting");
+    CHECK_EQ(g.step, Tb710fuGraphMicPrepare, "no early failure");
+
+    Tb710fuAudioGraph ready = g, refused = g, unsent = g;
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&ready, deadline, 1, 7, 0), 1, "last reply processed before expiry");
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&refused, 200, 1, 3, 5), 0, "PRM refusal blocks init");
+    CHECK_EQ(refused.step, Tb710fuGraphFailed, "PRM refusal fails without waiting");
+    CHECK_EQ(refused.last_status, 5u, "keep the DSP refusal");
+    CHECK_EQ(refused.last_error, Tb710fuAudioErrorGpr, "report the PRM failure");
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&unsent, 200, 0, 3, 0), 0, "local queue refused");
+    CHECK_EQ(unsent.step, Tb710fuGraphFailed, "missing request cannot complete");
+    CHECK_EQ(unsent.timeouts, 0u, "a refused enqueue did not time out");
+
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&g, deadline, 1, 3, 0), 0, "missing reply reaches fixed deadline");
+    CHECK_EQ(g.last_error, Tb710fuAudioErrorTimeout, "report the clock wait separately from a refusal");
+    CHECK_EQ(tb710fu_graph_pump(&g, deadline), -1, "failed graph sends no prepare");
+    CHECK_EQ(tb710fu_graph_mic_clocks_ready(&g, deadline + 1, 1, 7, 0), 0, "late reply cannot restart the graph");
+    CHECK_EQ(g.timeouts, 1u, "one clock timeout");
+    CHECK_EQ(g.failures, 1u, "one terminal failure");
+    CHECK_EQ(g.gpr.sent, 0u, "no extra GPR commands");
+    printf("ok   engine: microphone clock replies, refusal and timeout\n");
+}
+
 /* ------------------------------------ the ABI ------------------------------------ */
 
 static void testAbi(void)
@@ -1062,6 +1096,7 @@ int main(void)
     testGpr();
     testReach();
     testEngine();
+    testMicClockWait();
     testAbi();
     printf("\n%d checks, %d failures\n", gChecks, gFailures);
     if (gFailures) {

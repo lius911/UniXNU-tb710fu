@@ -12,7 +12,7 @@ static unsigned reply_sequence;
 static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_length;
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static struct cfg80211_internal_bss bss[2];
-static unsigned bss_refs;
+static unsigned bss_refs, bss_expirations;
 static unsigned registrations, unregistrations, management_frames;
 static struct cfg80211_registered_device *rdev;
 static struct wireless_dev wdev;
@@ -29,6 +29,11 @@ static const struct lx_platform platform = { .now_ms = now, .sleep_ms = sleep_ms
   .log = log_line, .halt = halt, .alloc = allocate, .free = release,
   .dma_alloc = dma_allocate, .dma_free = dma_release };
 static void locked(void) { assert(lx_rtnl_is_locked() && mutex_is_locked(&rdev->wiphy.mtx)); }
+/* This mapping fixture has a static BSS list. The runtime test exercises Linux expiry. */
+void cfg80211_bss_expire(struct cfg80211_registered_device *device) {
+  locked(); assert(device == rdev && spin_is_locked(&device->bss_lock));
+  bss_expirations++;
+}
 static int open_dev(struct net_device *dev) { (void)dev; assert(!mutex_is_locked(&rdev->wiphy.mtx)); opens++; return 0; }
 static int stop_dev(struct net_device *dev) { (void)dev; assert(!mutex_is_locked(&rdev->wiphy.mtx)); stops++; wdev.connected = false; return 0; }
 static const struct net_device_ops net_ops = { .ndo_open = open_dev, .ndo_stop = stop_dev };
@@ -118,7 +123,7 @@ static int change_station(struct wiphy *wiphy, struct net_device *dev, const u8 
   assert(parameters->listen_interval == -1 && parameters->support_p2p_ps == -1 && parameters->sta_flags_set == BIT(NL80211_STA_FLAG_AUTHORIZED));
   ports++; return 0;
 }
-static int tx_port(struct wiphy *wiphy, struct net_device *dev, const void *frame, size_t length,
+static int tx_port(struct wiphy *wiphy, struct net_device *dev, const u8 *frame, size_t length,
   const u8 *destination, __be16 protocol, bool no_encrypt, int link, u64 *cookie) {
   (void)wiphy; (void)dev; locked(); assert(length == 4 && frame && ether_addr_equal(destination, ap));
   assert(protocol == cpu_to_be16(ETH_P_PAE) && no_encrypt && link == -1); *cookie = 0x123456789abULL; eapols++; return 0;
@@ -250,9 +255,11 @@ int main(void) {
   atomic_set(&bss[0].hold, 0);
   channel.flags = 0;
   bss[0].ts = bss[1].ts = jiffies;
+  unsigned before_paging = bss_expirations;
   assert(list_bss(0) == NW_CONTROL_OK);
   ((struct cfg80211_bss_ies *)bss[1].pub.ies)->data[2] = 'z';
   begin(NW_CONTROL_GET_BSS); nw_control_put_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, 1); assert(exchange() == NW_CONTROL_OK);
+  assert(bss_expirations == before_paging + 1); /* Once per snapshot, not once per page. */
   struct nw_control_view view; size_t length; assert(!nw_control_decode(last_reply, reply_length, &view));
   const u8 *ies = nw_control_get(&view, NW_CONTROL_ATTR_IE, &length); assert(ies && length == 5 && ies[2] == 'a');
   assert(run_scan(0) == NW_CONTROL_OK); finish_scan(dev, 5180, 0, false);

@@ -67,6 +67,7 @@ static struct {
     int power_result;
     char firmware[64];
     uint64_t rx_dropped;
+    uint64_t session;
 } bt_tty={.major=-1,.boot=-1,.speed=115200};
 
 /* Native stack activity: power requests, boot-state reads, opens, speed requests. */
@@ -112,11 +113,11 @@ static void bt_tty_wake_writers(void)
 
 /* UART owner side. receive returns the bytes taken: all of them while nobody has the device open (discarded), else what
  * fits in the FIFO; the owner keeps the rest and offers it again. */
-uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
+uint32_t qbt_transport_receive_session(uint64_t session,const uint8_t *data,uint32_t n)
 {
     if(!n) return 0;
     lck_mtx_lock(&bt_tty_lock);
-    if(!bt_tty.open || bt_tty.closing || bt_tty.boot) {
+    if(!bt_tty.open || bt_tty.closing || bt_tty.boot || (session && session!=bt_tty.session)) {
         bt_tty.rx_dropped+=n;lck_mtx_unlock(&bt_tty_lock);return n;
     }
     if(n>BT_TTY_FIFO-bt_tty.rx_len) n=BT_TTY_FIFO-bt_tty.rx_len;
@@ -127,6 +128,10 @@ uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
     lck_mtx_unlock(&bt_tty_lock);
     return n;
 }
+uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
+{
+    return qbt_transport_receive_session(0,data,n);
+}
 uint32_t qbt_transport_tx_pending(void)
 {
     lck_mtx_lock(&bt_tty_lock);
@@ -134,20 +139,32 @@ uint32_t qbt_transport_tx_pending(void)
     lck_mtx_unlock(&bt_tty_lock);
     return n;
 }
-uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
+uint32_t qbt_transport_tx_take_session(uint64_t session,uint8_t *data,uint32_t max)
 {
     lck_mtx_lock(&bt_tty_lock);
+    if(session && (session!=bt_tty.session || !bt_tty.open || bt_tty.closing || bt_tty.boot)) {
+        lck_mtx_unlock(&bt_tty_lock);
+        return 0;
+    }
     uint32_t n=bt_tty.tx_len<max?bt_tty.tx_len:max;
     bt_tty_fifo_get(bt_tty.tx,&bt_tty.tx_head,&bt_tty.tx_len,data,n);
     if(n) bt_tty_wake_writers();
     lck_mtx_unlock(&bt_tty_lock);
     return n;
 }
-bool qbt_transport_active(void)
+uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
+{
+    return qbt_transport_tx_take_session(0,data,max);
+}
+uint64_t qbt_transport_session(void)
 {
     lck_mtx_lock(&bt_tty_lock);
-    bool active=bt_tty.open && !bt_tty.closing && !bt_tty.boot;
-    lck_mtx_unlock(&bt_tty_lock);return active;
+    uint64_t session=bt_tty.open && !bt_tty.closing && !bt_tty.boot ? bt_tty.session : 0;
+    lck_mtx_unlock(&bt_tty_lock);return session;
+}
+bool qbt_transport_active(void)
+{
+    return qbt_transport_session()!=0;
 }
 
 /* Asks the worker to start the controller and waits for its result (the worker keeps a running controller as it is).
@@ -174,6 +191,7 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
     lck_mtx_lock(&bt_tty_lock);
     if(bt_tty.open){lck_mtx_unlock(&bt_tty_lock);return EBUSY;}
     bt_tty.open=true;bt_tty.closing=false;
+    ++bt_tty.session;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_termios_default();
     int boot=bt_tty.boot;
@@ -405,7 +423,10 @@ void qbt_transport_power_result(bool enabled,int error,const char *firmware,uint
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(enabled && !error){bt_tty.speed=speed;if(!bt_tty.open)bt_tty_termios_default();}
     bt_tty.boot=error?error:enabled?0:ENETDOWN;
-    if(!enabled || error)bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+    if(!enabled || error) {
+        ++bt_tty.session;
+        bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+    }
     bt_tty.power_pending=false;bt_tty.power_result=error;
     printf("[bluetooth tty] power=%u error=%d firmware=%s speed=%u\n",enabled,error,firmware?firmware:"",speed);
     wakeup(&bt_tty.boot);

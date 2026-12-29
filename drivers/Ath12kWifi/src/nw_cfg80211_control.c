@@ -8,6 +8,7 @@
 #include "cfg80211/trace.h"
 #include "nw_control_endpoint.h"
 #include "nw_cfg80211_control.h"
+#include "nw_abi.h"
 #include "nw_scan_policy.h"
 #include "nw_bss_policy.h"
 
@@ -142,6 +143,7 @@ static int snapshot_build(struct cfg80211_registered_device *rdev) {
   size_t memory = 0; unsigned count = 0;
   int result = 0;
   rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
+  cfg80211_bss_expire(rdev);
   struct cfg80211_internal_bss *entry;
   list_for_each_entry(entry, &rdev->bss_list, list) {
     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
@@ -615,7 +617,10 @@ void nl80211_send_rx_assoc(struct cfg80211_registered_device *rdev, struct net_d
       (!bss || !nw_control_put_u32(&b, NW_CONTROL_ATTR_SIGNAL,
           rdev->wiphy.signal_type == CFG80211_SIGNAL_TYPE_MBM ? bss->signal / 100 : bss->signal)) &&
       !nw_control_put(&b, NW_CONTROL_ATTR_IE, data->buf + 30, data->len - 30) &&
-      !nw_control_put(&b, NW_CONTROL_ATTR_REQUEST_IE, data->req_ies, data->req_ies_len)) nw_cfg80211_event_send(&b);
+      !nw_control_put(&b, NW_CONTROL_ATTR_REQUEST_IE, data->req_ies, data->req_ies_len)) {
+    if (!nw_cfg80211_event_send(&b) && bss && !get_unaligned_le16(data->buf + 26) && observer.associated)
+      observer.associated(bss);
+  }
   memzero_explicit(bytes, capacity); kfree(bytes);
 }
 static void timeout_event(struct net_device *dev, const u8 *address, unsigned operation) {

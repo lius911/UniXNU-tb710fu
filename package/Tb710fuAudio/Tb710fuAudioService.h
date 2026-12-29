@@ -162,6 +162,7 @@ public:
     uint32_t micHwOk = 0;
     uint32_t micClockSent = 0;
     uint32_t micClockReady = 0;
+    uint32_t micClockRefusal = 0;
     uint32_t captureDrops = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 

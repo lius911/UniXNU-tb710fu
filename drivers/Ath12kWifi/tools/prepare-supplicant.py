@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the verified release; alter only backend registration and notifications."""
+"""Stage the verified release with native registration, selection and event hooks."""
 import hashlib
 import json
 from pathlib import Path
@@ -56,6 +56,33 @@ replace("wpa_supplicant/wpa_supplicant.c", "\tssid->auth_failures++;",
         "#ifdef CONFIG_DRIVER_SHENG\n\tnw_supplicant_auth_failed(wpa_s, reason);\n#endif\n\n\tssid->auth_failures++;")
 replace("wpa_supplicant/wpa_supplicant.c", '#include "ctrl_iface.h"',
         '#include "ctrl_iface.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
+# The upstream scan sorter runs after the driver's get_scan_results2. Apply
+# the station's band preference once here for both fresh and cached results,
+# then let the original SME match the profile and handle authentication.
+# A cached 2.4 GHz selection must take the normal fast-associate miss path
+# so the caller scans before falling back.
+replace("wpa_supplicant/events.c", '#include "bss.h"',
+        '#include "bss.h"\n#ifdef CONFIG_DRIVER_SHENG\n#include "nw_supplicant_frontend.h"\n#endif')
+# Keep scan results, completion notifications and scan work cleanup intact.
+# Only the synchronous completion of a connected off-channel survey qualifies.
+select_scan = "\treturn wpas_select_network_from_last_scan(wpa_s, 1, own_request,"
+replace("wpa_supplicant/events.c", select_scan,
+        "#ifdef CONFIG_DRIVER_SHENG\n"
+        "\tif (own_request && wpa_s->drv_priv && os_strcmp(wpa_s->driver->name, \"sheng\") == 0) {\n"
+        "\t\textern int nw_sheng_survey_only(void *, const union wpa_event_data *);\n"
+        "\t\tif (nw_sheng_survey_only(wpa_s->drv_priv, data))\n"
+        "\t\t\treturn 0;\n"
+        "\t}\n"
+        "#endif\n" + select_scan)
+pick = "\tselected = wpa_supplicant_pick_network(wpa_s, &ssid, new_scan);"
+replace("wpa_supplicant/events.c", pick,
+        "#ifdef CONFIG_DRIVER_SHENG\n"
+        "\tint prefer_5ghz = nw_supplicant_order_candidates(wpa_s);\n"
+        "#endif\n" + pick + "\n"
+        "#ifdef CONFIG_DRIVER_SHENG\n"
+        "\tif (prefer_5ghz && !new_scan && selected && selected->freq < 5000)\n"
+        "\t\treturn -1;\n"
+        "#endif")
 for name, data in staged.items():
     write_changed(out / name, data)
 for relative, source in {

@@ -15,6 +15,10 @@ to spill to or remain on A720 psets (P0/P1).
    idle (still allowing immediate steals when cpu5 is busy with queued work).
 4. In Compaction, allow immediate compaction back to P2 whenever cpu5 is idle
    even if P2's 10 ms EWMA load average has not yet decayed to zero.
+5. In sched_edge_balance(), when P2 (cpu5) goes idle and foreign_psets[0] has
+   no rebalance candidate, scan native_psets[0] (A720 P0/P1) and send a
+   rebalance IPI to the highest-QoS unbound prime-bucket thread so 1T work
+   immediately returns to Cortex-X4 instead of staying stuck on A720.
 
 Origin-Commit: none (original)
 Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
@@ -60,7 +64,73 @@ index 5c8b3d1..e4f5a6b 100644
  		return true;
  	}
  
-@@ -6159,6 +6167,18 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -5904,4 +5912,65 @@ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pse
+ 		pset_unlock(candidate_pset);
+ 	}
++	pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
++	if (prime_pset != PSET_ID_INVALID && idle_pset->pset_id == prime_pset) {
++		/* Rate-limit prime rebalance IPIs to <= 1 per 2 ms (48000 ticks @ 24 MHz)
++		 * so short idle transitions never trigger an IPI storm. */
++		static _Atomic uint64_t last_prime_rebal_abs = 0;
++		uint64_t now_abs = mach_absolute_time();
++		uint64_t prev_abs = os_atomic_load(&last_prime_rebal_abs, relaxed);
++		if (now_abs - prev_abs < 48000ULL) {
++			return false;
++		}
++		sched_pset_iterate_state_t pstate = SCHED_PSET_ITERATE_STATE_INIT;
++		while (sched_iterate_psets_ordered(idle_pset, &idle_pset->spill_search_order[PERMISSIVE_MIGRATION_BUCKET],
++		    idle_pset->native_psets[0], &pstate)) {
++			processor_set_t candidate_pset = pset_for_id(pstate.spis_pset_id);
++			if (candidate_pset == idle_pset) {
++				continue;
++			}
++			pset_lock(candidate_pset);
++			if (pset_is_recommended(candidate_pset) == false) {
++				pset_unlock(candidate_pset);
++				continue;
++			}
++			uint64_t running_map = os_atomic_load(&candidate_pset->cpu_state_map[PROCESSOR_RUNNING], relaxed);
++			uint64_t pending_map = os_atomic_load(&candidate_pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++			uint64_t eligible_map = running_map & ~pending_map;
++			sched_bucket_t best_qos = TH_BUCKET_SCHED_MAX;
++			int16_t best_pri = -1;
++			bool best_is_user = false;
++			int best_cpu = -1;
++			for (int cpuid = lsb_first(eligible_map); cpuid >= 0; cpuid = lsb_next(eligible_map, cpuid)) {
++				thread_t active = processor_array[cpuid]->active_thread;
++				if (active == THREAD_NULL || active->bound_processor != PROCESSOR_NULL) {
++					continue;
++				}
++				sched_bucket_t q = os_atomic_load(&candidate_pset->cpu_running_buckets[cpuid], relaxed);
++				if (q == TH_BUCKET_FIXPRI || q == TH_BUCKET_SHARE_FG ||
++				    q == TH_BUCKET_SHARE_IN || q == TH_BUCKET_SHARE_DF) {
++					bool is_user = (get_threadtask(active) != kernel_task);
++					int16_t pri = active->sched_pri;
++					if (best_cpu == -1 || (is_user && !best_is_user) ||
++					    (is_user == best_is_user && (q < best_qos || (q == best_qos && pri > best_pri)))) {
++						best_qos = q;
++						best_pri = pri;
++						best_is_user = is_user;
++						best_cpu = cpuid;
++					}
++				}
++			}
++			if (best_cpu != -1) {
++				processor_t target_cpu = processor_array[best_cpu];
++				sched_ipi_type_t ipi_type = sched_ipi_action(target_cpu, NULL, SCHED_IPI_EVENT_REBALANCE);
++				pset_unlock(candidate_pset);
++				if (ipi_type != SCHED_IPI_NONE) {
++					os_atomic_store(&last_prime_rebal_abs, now_abs, relaxed);
++					sched_ipi_perform(target_cpu, ipi_type);
++				}
++				return false;
++			}
++			pset_unlock(candidate_pset);
++		}
++	}
+ 	return false;
+ }
+@@ -6159,6 +6219,18 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  		goto migrate_candidate_available_check;
  	}
  

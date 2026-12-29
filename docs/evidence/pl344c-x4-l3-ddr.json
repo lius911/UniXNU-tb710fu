@@ -1,0 +1,32 @@
+{
+  "recorded_at": "2026-12-26T16:15:00+08:00",
+  "branch": "exp/pl344-x4-l3-ddr",
+  "device_commit": "fa2ea1364511bdd78f6a27830c28f09d9e4001b0",
+  "kernel_inner_uuid": "304DBA0D-46E6-3032-AF5A-E23C5CF49225",
+  "signed_dir": "out/pl344c-local-signed",
+  "backup_dir": "out/edl-pl344c",
+  "gpt_boot_b_refreshed_to": "0x7F",
+  "metrics": {
+    "bench_suite_cpu_1t_miters": 184.51,
+    "bench_suite_cpu_1t_sec": 1.6260,
+    "bench_suite_cpu_6t_miters": 981.43,
+    "bench_suite_cpu_6t_sec": 1.8341,
+    "py_1t_loop_5m_sec": 0.8397,
+    "py_sha256_1g_gbps": 1.934,
+    "getppid_ns": 495.8,
+    "mem_bw_read_64m_gbps": 37.23,
+    "mem_bw_copy_64m_gbps": 25.84,
+    "mem_lat_16k_ns": 1.40,
+    "mem_lat_512k_ns": 3.33,
+    "mem_lat_2m_ns": 5.88,
+    "mem_lat_8m_ns": 7.38,
+    "mem_lat_12m_ns": 17.94,
+    "mem_lat_16m_ns": 69.85,
+    "mem_lat_64m_ns": 137.35,
+    "io_seq_write_256m_mbps": 1439.6,
+    "io_seq_read_256m_mbps": 1270.9,
+    "io_rand4k_read_qd1_iops": 15898,
+    "idle_ipi_per_sec": 12871,
+    "active_bench_ipi_per_sec": 10886
+  }
+}

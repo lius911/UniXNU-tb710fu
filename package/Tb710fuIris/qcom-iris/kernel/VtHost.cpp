@@ -57,6 +57,7 @@ extern "C" kern_return_t iris_start_copy_thread(thread_continue_t, void *, threa
 #include <libkern/copyio.h>
 #include "AvdFrames.h"
 #include "VtEncoderOptions.h"
+#include "VtEncodedSample.h"
 #include <pexpert/pexpert.h>
 
 using namespace vtwire;
@@ -455,9 +456,7 @@ struct Session {
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
-    uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
-    uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
-    bool describedToGuest = false;
+    vtenc::ParameterSets encSets;
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
     uint64_t nextHostRequest = 100;
@@ -1563,118 +1562,11 @@ void workerMain(void *argument, wait_result_t) {
 void teardown(Session *s);
 
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
-constexpr uint32_t MaxGuestMessage = 16384;
-
-// Atoms written as FigAtomWriter does: 32-bit big-endian size, type, body.
-class AtomOut {
-public:
-    AtomOut(uint8_t *buffer, uint32_t capacity) : out(buffer), cap(capacity) {}
-    uint32_t begin(uint32_t type) { const uint32_t at = len; uint8_t h[8] = {}; put32(h + 4, type); bytes(h, 8); return at; }
-    void end(uint32_t at) { if (good) put32(out + at, len - at); }
-    void leaf(uint32_t type, const void *data, uint32_t n) { const uint32_t at = begin(type); bytes(data, n); end(at); }
-    void bytes(const void *data, uint32_t n) {
-        if (!good || len + n > cap) { good = false; return; }
-        memcpy(out + len, data, n);
-        len += n;
-    }
-    bool ok() const { return good; }
-    uint32_t size() const { return len; }
-private:
-    uint8_t *out;
-    uint32_t cap, len = 0;
-    bool good = true;
-};
-
-// A property list of one object (a bool, an ASCII string or data), as the atom leaves carry them.
-uint32_t tinyPlist(uint8_t *out, uint32_t capacity, char kind, const void *data, uint32_t n) {
-    uint32_t at = 0;
-    auto put = [&](const void *src, uint32_t count) { if (at + count <= capacity) memcpy(out + at, src, count); at += count; };
-    auto byte = [&](uint8_t b) { put(&b, 1); };
-    put("bplist00", 8);
-    if (kind == 'b') byte(n ? 0x09 : 0x08);
-    else {
-        const uint8_t high = kind == 's' ? 0x50 : 0x40;
-        if (n < 15) byte(uint8_t(high | n));
-        else if (n < 256) { byte(uint8_t(high | 0x0f)); byte(0x10); byte(uint8_t(n)); }
-        else { byte(uint8_t(high | 0x0f)); byte(0x11); byte(uint8_t(n >> 8)); byte(uint8_t(n)); }
-        put(data, n);
-    }
-    const uint32_t table = at;
-    byte(8);   // the one object's offset
-    uint8_t trailer[32] = {};
-    trailer[6] = 1;
-    trailer[7] = 1;
-    put64(trailer + 8, 1);
-    put64(trailer + 24, table);
-    put(trailer, 32);
-    return at <= capacity ? at : 0;
-}
-
-void plistLeaf(AtomOut &a, uint32_t type, char kind, const void *data, uint32_t n) {
-    uint8_t buffer[512];
-    const uint32_t size = tinyPlist(buffer, sizeof buffer, kind, data, n);
-    if (size) a.leaf(type, buffer, size);
-    else a.leaf(type, nullptr, 0);
-}
-void stringKey(AtomOut &a, const char *key) { plistLeaf(a, cc("strk"), 's', key, uint32_t(strlen(key))); }
-
-// A CMTime of a 'para' (value, timescale, flags, epoch; big endian) as CMTime's own memory (little endian).
-void cmTimeLittle(const uint8_t *big, uint8_t *little) {
-    const uint64_t value = be64(big), epoch = be64(big + 16);
-    const uint32_t scale = be32(big + 8), flags = be32(big + 12);
-    memcpy(little, &value, 8);
-    memcpy(little + 8, &scale, 4);
-    memcpy(little + 12, &flags, 4);
-    memcpy(little + 16, &epoch, 8);
-}
 
 bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
 
-// The avcC or hvcC of the session's parameter sets.
-uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) {
-    if (!hevcSession(s)) {
-        if (s->spsSize < 4 || !s->ppsSize || 11 + s->spsSize + s->ppsSize > capacity) return 0;
-        uint32_t at = 0;
-        out[at++] = 1; out[at++] = s->sps[1]; out[at++] = s->sps[2]; out[at++] = s->sps[3];
-        out[at++] = 0xff;   // 4-byte NAL lengths
-        out[at++] = 0xe1;   // one SPS
-        out[at++] = uint8_t(s->spsSize >> 8); out[at++] = uint8_t(s->spsSize);
-        memcpy(out + at, s->sps, s->spsSize); at += s->spsSize;
-        out[at++] = 1;
-        out[at++] = uint8_t(s->ppsSize >> 8); out[at++] = uint8_t(s->ppsSize);
-        memcpy(out + at, s->pps, s->ppsSize); at += s->ppsSize;
-        return at;
-    }
-    // hvcC: the general profile, tier, level and their flags straight from the SPS's profile_tier_level (bytes 3-14 after the
-    // two-byte NAL header and the byte of IDs), 4:2:0 8-bit, 4-byte NAL lengths, then the VPS, SPS and PPS arrays.
-    if (s->spsSize < 15 || !s->vpsSize || !s->ppsSize || 23 + 15 + s->vpsSize + s->spsSize + s->ppsSize > capacity) return 0;
-    uint32_t at = 0;
-    out[at++] = 1;
-    memcpy(out + at, s->sps + 3, 12); at += 12;   // profile space/tier/idc, compatibility flags, constraint flags, level
-    out[at++] = 0xf0; out[at++] = 0x00;            // min_spatial_segmentation_idc 0
-    out[at++] = 0xfc;                              // parallelismType 0
-    out[at++] = 0xfd;                              // chroma_format_idc 1
-    out[at++] = 0xf8;                              // bit_depth_luma 8
-    out[at++] = 0xf8;                              // bit_depth_chroma 8
-    out[at++] = 0; out[at++] = 0;                  // avgFrameRate 0
-    out[at++] = 0x0f;                              // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1, length 4
-    out[at++] = 3;
-    const struct { uint8_t type; const uint8_t *nal; uint32_t size; } arrays[3] = {
-        {32, s->vps, s->vpsSize}, {33, s->sps, s->spsSize}, {34, s->pps, s->ppsSize}};
-    for (const auto &a : arrays) {
-        out[at++] = uint8_t(0x80 | a.type);
-        out[at++] = 0; out[at++] = 1;
-        out[at++] = uint8_t(a.size >> 8); out[at++] = uint8_t(a.size);
-        memcpy(out + at, a.nal, a.size); at += a.size;
-    }
-    return at;
-}
-
 // Efds: the guest makes the stream's format description (and answers with it, which this host does not need).
-bool describeToGuest(Session *s) {
-    uint8_t record[1024];
-    const uint32_t recordSize = configurationRecord(s, record, sizeof record);
-    if (!recordSize) { failed(80, int32_t(s->spsSize)); return false; }
+bool describeToGuest(Session *s, const uint8_t *record, uint32_t recordSize) {
     Plist *p = new Plist();
     uint8_t *message = static_cast<uint8_t *>(IOMallocZero(4096));
     bool sent = false;
@@ -1706,125 +1598,69 @@ bool describeToGuest(Session *s) {
     return sent;
 }
 
-// Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
-void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
-    const uint32_t capacity = size + 4096;
-    uint8_t *sbuf = static_cast<uint8_t *>(IOMalloc(capacity));
-    uint8_t *message = static_cast<uint8_t *>(IOMalloc(MaxGuestMessage));
-    if (!sbuf || !message) { if (sbuf) IOFree(sbuf, capacity); if (message) IOFree(message, MaxGuestMessage); return; }
-    uint32_t sbufSize = 0;
-    if (data) {
-        AtomOut a(sbuf, capacity);
-        const uint32_t top = a.begin(cc("sbuf"));
-        uint8_t pts[24], duration[24], timing[72] = {};
-        cmTimeLittle(f.pts, pts);
-        cmTimeLittle(f.duration, duration);
-        a.leaf(cc("opts"), pts, 24);
-        memcpy(timing, duration, 24);
-        memcpy(timing + 24, pts, 24);   // decode time: invalid (no reordering)
-        a.leaf(cc("stia"), timing, 72);
-        a.leaf(cc("sdat"), data, size);
-        const uint32_t one = 1;
-        a.leaf(cc("nsmp"), &one, 4);
-        a.leaf(cc("ssiz"), &size, 4);
-        const uint32_t fdsc = a.begin(cc("fdsc"));
-        const uint32_t media = cc("vide"), codec = s->codec;
-        const int32_t dimensions[2] = {int32_t(s->width), int32_t(s->height)};
-        a.leaf(cc("mdia"), &media, 4);   // little endian, as CoreMedia keeps a FourCC
-        a.leaf(cc("vdim"), dimensions, 8);
-        a.leaf(cc("codc"), &codec, 4);
-        uint8_t record[1024];
-        const uint32_t recordSize = configurationRecord(s, record, sizeof record);
-        const uint32_t extn = a.begin(cc("extn"));
-        const uint32_t dict = a.begin(cc("dict"));
-        const uint32_t entry = a.begin(cc("keyv"));
-        stringKey(a, "SampleDescriptionExtensionAtoms");
-        const uint32_t atoms = a.begin(cc("dict"));
-        const uint32_t atomEntry = a.begin(cc("keyv"));
-        stringKey(a, hevcSession(s) ? "hvcC" : "avcC");
-        plistLeaf(a, cc("datv"), 'd', record, recordSize);
-        a.end(atomEntry);
-        a.end(atoms);
-        a.end(entry);
-        a.end(dict);
-        a.end(extn);
-        a.end(fdsc);
-        const uint32_t sary = a.begin(cc("sary"));
-        const uint32_t array = a.begin(cc("aray"));
-        // A sync sample has no NotSync at all (WebRTC and others test for the key, not its value).
-        const uint32_t attachments = a.begin(cc("dict"));
-        if (!key) {
-            const uint32_t notSync = a.begin(cc("keyv"));
-            stringKey(a, "NotSync");
-            plistLeaf(a, cc("bulv"), 'b', nullptr, 1);
-            a.end(notSync);
-        }
-        const uint32_t depends = a.begin(cc("keyv"));
-        stringKey(a, "DependsOnOthers");
-        plistLeaf(a, cc("bulv"), 'b', nullptr, key ? 0 : 1);
-        a.end(depends);
-        a.end(attachments);
-        a.end(array);
-        a.end(sary);
-        a.end(top);
-        if (!a.ok()) { failed(82, int32_t(size)); error = -12902; }
-        else sbufSize = a.size();
-    }
-    // The head parameters, then the sample buffer in pieces of what fits a message.
+// Eemt: one complete sample, or a dropped frame. Even on allocation failure a
+// dropped-frame response fits on the stack (header, frame, status, flags, UUID).
+void emitEncoded(Session *s, const Session::Frame &f, uint8_t *storage, uint32_t capacity,
+                 uint32_t sbufSize, int32_t error) {
+    uint8_t dropped[vtenc::FrameHeader];
+    if (!storage) { storage = dropped; capacity = sizeof dropped; }
     const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
+    AbsoluteTime pressureDeadline = 0;
     uint32_t sent = 0;
-    bool first = true;
     for (;;) {
-        Writer w(message, MaxGuestMessage);
-        const uint32_t room = first ? MaxGuestMessage - 48 - 24 - 20 - 20 - 32 - 16 : MaxGuestMessage - 48 - 16;
-        const uint32_t chunk = sbufSize - sent < room ? sbufSize - sent : room;
-        const bool last = sent + chunk == sbufSize;
-        w.header(cc("Eemt"), last ? FlagHostRequest : 0x10, s->uuid, last ? request : 0);
-        if (first) {
-            w.s64(cc(",frm"), f.frame);
-            w.s32(cc(",err"), error);
-            w.u32(cc(",efl"), error ? 3 : 1);   // kVTEncodeInfo_Asynchronous, | FrameDropped
-            w.uuid(cc(",uui"), f.uuid);
-        }
-        if (chunk) {
-            uint8_t prefix[16];
-            put32(prefix, 16 + chunk);
-            put32(prefix + 4, cc("para"));
-            put32(prefix + 8, cc(",sbf"));
-            put32(prefix + 12, cc("=sbf"));
-            if (w.size() + 16 + chunk <= MaxGuestMessage) {
-                memcpy(message + w.size(), prefix, 16);
-                memcpy(message + w.size() + 16, sbuf + sent, chunk);
-            }
-        }
-        const uint32_t length = w.size() + (chunk ? 16 + chunk : 0);
-        sent += chunk;
-        first = false;
-        if (last) {
-            // The final piece is the host's request: sent and waited for as one.
+        const auto piece = vtenc::framePiece(storage,capacity,sbufSize,sent,s->uuid,request,f.uuid,f.frame,error);
+        if (!piece.bytes) { failed(82,int32_t(sbufSize)); return; }
+        if (piece.last) {
             IOLockLock(s->lock);
             s->awaitedRequest = request;
             s->replied = false;
             IOLockUnlock(s->lock);
-            vt_host_replies = vt_host_replies + 1;
-            s->client->send(s->client->transport, message, length);
+        }
+        vt_host_replies = vt_host_replies + 1;
+        bool queued = s->client->send(s->client->transport,piece.bytes,piece.length);
+        // A key frame can exceed the 256 KiB shared queue. Give the guest a
+        // chance to drain it without advancing past a rejected fragment. All
+        // retries share a budget of one frame interval for real-time sessions.
+        if (!queued && !pressureDeadline) {
+            const uint32_t fps = s->options.fpsQ16;
+            const uint32_t budget = s->options.realtime && fps ? ((1000u << 16) + fps - 1) / fps : FinishMs;
+            clock_interval_to_deadline(budget,kMillisecondScale,&pressureDeadline);
+        }
+        while (!queued && mach_absolute_time() < pressureDeadline) {
+            IOLockLock(s->lock);
+            const bool stopping = s->stopping;
+            IOLockUnlock(s->lock);
+            if (stopping) break;
+            IOSleep(1);
+            queued = s->client->send(s->client->transport,piece.bytes,piece.length);
+        }
+        if (piece.last) {
             IOLockLock(s->lock);
             AbsoluteTime deadline;
             clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-            while (!s->replied && !s->stopping)
+            while (queued && !s->replied && !s->stopping)
                 if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
-            const bool replied = s->replied;
+            const bool replied = queued && s->replied && !s->replyError;
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
             if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
             if (!replied) failed(83, int32_t(request));
-            break;
+            return;
         }
-        vt_host_replies = vt_host_replies + 1;
-        s->client->send(s->client->transport, message, length);
+        // Do not deliver a partial sample as a successful frame.
+        if (!queued) { failed(83,int32_t(request)); return; }
+        sent += piece.payload;
     }
-    IOFree(sbuf, capacity);
-    IOFree(message, MaxGuestMessage);
+}
+
+void retireFrame(Session *s, Session::Frame *f);
+
+// Called by the worker without s->lock. Complete each failed submission exactly
+// once so MaxFrameDelayCount=0 does not block the rest of the stream until ecfr.
+void dropFrame(Session *s, Session::Frame *f, int32_t error) {
+    if (!f) return;
+    emitEncoded(s,*f,nullptr,0,0,error);
+    retireFrame(s,f);
 }
 
 // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
@@ -1859,21 +1695,29 @@ bool feedFrame(Session *s) {
     } else {
         failed(84, int32_t(need));
     }
+    const bool copied = surface && need <= out.length;
     OSSafeReleaseNULL(map);
     if (memory) { memory->complete(); memory->release(); }
     V4l2Buffer b = {};
     b.index = index; b.type = TypeOutputMplane;
     b.sec = frame;
     b.plane.bytesused = need;
-    const int r = queueBuffer(s, b, out);
+    const int r = copied ? queueBuffer(s, b, out) : -12911;
+    if (r) {
+        if (copied) failed(85, r);
+        dropFrame(s,f,-12911);
+    }
     IOLockLock(s->lock);
-    if (r) { failed(85, r); out.queued = false; }
+    if (r) out.queued = false;
     return true;
 }
 
 Session::Frame *findFrame(Session *s, int64_t frame) {
-    for (unsigned i = s->frameTail; i != s->frameHead; ++i)
-        if (s->frames[i % 64].frame == frame) return &s->frames[i % 64];
+    if (frame == INT64_MIN) return nullptr;
+    for (unsigned i = s->frameTail; i != s->frameHead; ++i) {
+        Session::Frame &f = s->frames[i % 64];
+        if (f.fed && f.frame == frame) return &f;
+    }
     return nullptr;
 }
 
@@ -1885,57 +1729,41 @@ void retireFrame(Session *s, Session::Frame *f) {
     IOLockUnlock(s->lock);
 }
 
-// A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
+// Only this worker retires frames. The producer cannot reuse the matched
+// slot while we are building the sample or waiting for the guest's reply.
 void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags, int64_t frame) {
-    const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
-    uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
-    if (!avcc) return;
-    uint32_t avccSize = 0;
-    bool picture = false, key = flags & BufFlagKeyframe;
-    const bool hevc = hevcSession(s);
-    while (p < end) {
-        // The next start code, then the NAL unit up to the one after it.
-        const uint8_t *start = p;
-        while (start + 3 <= end && !(start[0] == 0 && start[1] == 0 && start[2] == 1)) ++start;
-        if (start + 3 > end) break;
-        const uint8_t *nal = start + 3, *next = nal;
-        while (next + 3 <= end && !(next[0] == 0 && next[1] == 0 && (next[2] == 1 || (next[2] == 0 && next + 3 < end && next[3] == 1)))) ++next;
-        if (next + 3 > end) next = end;
-        const uint32_t n = uint32_t(next - nal);
-        p = next;
-        if (!n) continue;
-        const unsigned type = hevc ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
-        uint8_t *set = nullptr;
-        uint32_t *setSize = nullptr;
-        if (hevc ? type == 32 : false) { set = s->vps; setSize = &s->vpsSize; }
-        else if (hevc ? type == 33 : type == 7) { set = s->sps; setSize = &s->spsSize; }
-        else if (hevc ? type == 34 : type == 8) { set = s->pps; setSize = &s->ppsSize; }
-        if (set) {
-            if (n <= 256 && (n != *setSize || memcmp(set, nal, n))) {
-                memcpy(set, nal, n);
-                *setSize = n;
-                s->describedToGuest = false;
-            }
-            continue;
-        }
-        if (hevc ? (type == 35) : (type == 9)) continue;   // access unit delimiters
-        const bool vcl = hevc ? type < 32 : (type >= 1 && type <= 5);
-        if (vcl) { picture = true; if (hevc ? (type >= 16 && type <= 21) : type == 5) key = true; }
-        const uint8_t length[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
-        memcpy(avcc + avccSize, length, 4);
-        memcpy(avcc + avccSize + 4, nal, n);
-        avccSize += 4 + n;
-    }
     IOLockLock(s->lock);
-    Session::Frame *f = picture ? findFrame(s, frame) : nullptr;
+    Session::Frame *f = findFrame(s,frame);
     IOLockUnlock(s->lock);
-    if (picture && !f) failed(86, int32_t(frame));
-    if (f) {
-        if (!s->describedToGuest) s->describedToGuest = describeToGuest(s);
-        emitEncoded(s, *f, avcc, avccSize, key, 0);
-        retireFrame(s, f);
+    const Mapped &capture = s->capture[index];
+    if ((flags & BufFlagError) || !capture.bytes || bytesused > capture.length) {
+        failed(82,int32_t(bytesused));
+        dropFrame(s,f,-12911);
+        return;
     }
-    IOFree(avcc, bytesused + 64);
+    const bool hevc = hevcSession(s);
+    const uint32_t capacity = vtenc::sampleCapacity(bytesused);
+    uint8_t *sbuf = f && capacity ? static_cast<uint8_t *>(IOMalloc(capacity)) : nullptr;
+    vtenc::AtomOut a(sbuf ? sbuf + vtenc::Headroom : nullptr,sbuf ? capacity - vtenc::Headroom : 0);
+    if (f) vtenc::beginSample(a,f->pts,f->duration);
+    const vtenc::Picture picture = vtenc::appendAccessUnit(a,s->encSets,hevc,(flags & BufFlagKeyframe) != 0,
+                                                         capture.bytes,bytesused);
+    if (picture.present && !f) failed(86,int32_t(frame));
+    if (picture.present && f) {
+        uint8_t record[1024];
+        const uint32_t recordSize = vtenc::configurationRecord(s->encSets,hevc,record,sizeof record);
+        if (!recordSize) failed(80,int32_t(s->encSets.spsSize));
+        vtenc::endSample(a,picture,s->codec,s->width,s->height,hevc,record,recordSize);
+        if (a.ok()) {
+            if (!s->encSets.described) s->encSets.described = describeToGuest(s,record,recordSize);
+            emitEncoded(s,*f,sbuf,capacity,a.size(),0);
+            retireFrame(s,f);
+        } else {
+            if (recordSize) failed(82,int32_t(bytesused));
+            dropFrame(s,f,sbuf ? -12902 : -12904);
+        }
+    }
+    if (sbuf) IOFree(sbuf,capacity);
 }
 
 int encoderCommand(Session *s, uint32_t command) {
@@ -1964,7 +1792,7 @@ void answerEncodeFinish(Session *s) {
         ++s->frameTail;
         if (f.frame == INT64_MIN) continue;
         IOLockUnlock(s->lock);
-        emitEncoded(s, f, nullptr, 0, false, -12911);
+        emitEncoded(s, f, nullptr, 0, 0, -12911);
         IOLockLock(s->lock);
     }
     Header h;
@@ -2006,10 +1834,12 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
             IOLockLock(s->lock);
             s->output[e.index].queued = false;
+            Session::Frame *f = (e.flags & BufFlagError) ? findFrame(s,e.sec) : nullptr;
             IOLockUnlock(s->lock);
+            if (f) dropFrame(s,f,-12911);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
-            if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
+            if (e.bytesused || (e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
             if (e.flags & BufFlagLast) endEncodeDrain(s);
             requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
@@ -2065,8 +1895,7 @@ int prepareEncoder(Session *s) {
     if (o.enhancementLayers() < 0 || (!o.temporal && o.enhancementLayers()) ||
         uint64_t(o.clean[0]) + 2ull * o.clean[2] > width ||
         uint64_t(o.clean[1]) + 2ull * o.clean[3] > height) return -12902;
-    s->spsSize = s->ppsSize = s->vpsSize = 0;
-    s->describedToGuest = false;
+    s->encSets.reset();
     s->frameHead = s->frameTail = 0;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
@@ -2138,7 +1967,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     int64_t frame = 0;
     Param pts, duration, uuid;
     if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||
-        !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
+        frame == INT64_MIN || !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
     SurfaceView view;
     bool surface = false;
     IOLockLock(s->surfaceLock);
@@ -2152,6 +1981,11 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     IOLockUnlock(s->surfaceLock);
     if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &plane = view.plane[i];
+        if (!vtenc::planeFits(view.size,plane.offset,plane.bytesPerRow,plane.height,s->width,s->height >> i))
+            return -12902;
+    }
     IOLockLock(s->lock);
     const uint32_t maxPending = s->options.delay < 63 ? s->options.delay + 1 : 64;
     if (s->frameHead - s->frameTail >= maxPending) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
@@ -2237,28 +2071,28 @@ void teardown(Session *s) {
     OSSafeReleaseNULL(s->holder);
 }
 
+// OPD2515 f4ff6db esav contract, with the local validated options and Q16 precision.
+void replyEncoderAvailable(Client *c, const Header &h, const Session *s) {
+    if (!s || !s->encoder) { replyStatus(c,h,-12903); return; }
+    Plist *p = new Plist();
+    if (!p) { replyStatus(c,h,-12904); return; }
+    uint8_t buffer[512];
+    Writer w(buffer,sizeof buffer);
+    w.header(h.type,FlagReply,h.uuid,h.request);
+    w.s32(cc(",err"),0);
+    w.plist(cc(",pro"),*p,vtenc::available(*p,s->options,hevcSession(s)));
+    if (w.ok()) sendToGuest(c,w,buffer);
+    else replyStatus(c,h,-12904);
+    delete p;
+}
+
 // esup and ecop share the same schema as eset/emul.
 void supportedProperties(Client *c, const Header &h, const Session *s) {
     Plist *p = new Plist();
     auto *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
         const bool enc = h.type == cc("esup");
-        const int keys[] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-        const int hw[] = {p->string("Boolean"), p->string("ReadOnly")};
-        int names[vtenc::Count + 1], values[vtenc::Count + 1];
-        names[0] = p->string(enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder");
-        values[0] = p->dict(keys, hw, 2);
-        unsigned count = 1;
-        if (enc) {
-            const int rw = p->string("ReadWrite");
-            for (unsigned i = 0; i < vtenc::Count; ++i) {
-                if (i == vtenc::Entropy && s && hevcSession(s)) continue;
-                const int attrs[] = {p->string(vtenc::fields[i].type), rw};
-                names[count] = p->string(vtenc::fields[i].name);
-                values[count++] = p->dict(keys, attrs, 2);
-            }
-        }
-        const int supported = p->dict(names, values, count);
+        const int supported = vtenc::supported(*p,enc,s && hevcSession(s));
         Writer w(buffer, 4096);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.s32(cc(",err"), 0);
@@ -2318,20 +2152,22 @@ void encoderList(Client *c, const Header &h) {
             {cc("avc1"), "H.264", "com.unixnu.videoencoder.iris.avc", "UniXNU Video Encoder - AVC (iris)"},
             {cc("hvc1"), "HEVC", "com.unixnu.videoencoder.iris.hevc", "UniXNU Video Encoder - HEVC (iris)"},
         };
+        const bool ready = VtEncoder && encoderDevice() != ~0u;
         int entries[2] = {};
-        for (int i = 0; VtEncoder && i < 2; ++i) {
-            const int keys[5] = {p->string("VTCodecType"), p->string("VTCodecName"), p->string("CMClassImplementationName"),
-                                 p->string("VTRating"), p->string("CMClassImplementationID")};
-            const int values[5] = {p->integer(codecs[i].type), p->string(codecs[i].name), p->string(codecs[i].description),
-                                   p->integer(400), p->string(codecs[i].id)};
-            entries[i] = p->dict(keys, values, 5);
+        for (int i = 0; ready && i < 2; ++i) {
+            const int keys[] = {p->string("VTCodecType"), p->string("VTCodecName"), p->string("CMClassImplementationName"),
+                                p->string("VTRating"), p->string("CMClassImplementationID"), p->string("VTSupportedProfileArray")};
+            const int values[] = {p->integer(codecs[i].type), p->string(codecs[i].name), p->string(codecs[i].description),
+                                  p->integer(400), p->string(codecs[i].id), vtenc::profiles(*p,i == 1)};
+            entries[i] = p->dict(keys,values,6);
         }
-        const int list = p->array(entries, VtEncoder && encoderDevice() != ~0u ? 2 : 0);
+        const int list = p->array(entries,ready ? 2 : 0);
         Writer w(buffer, 4096);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.plist(cc(",enc"), *p, list);
         w.u32(cc(",ver"), 6);
-        sendToGuest(c, w, buffer);
+        if (w.ok()) sendToGuest(c,w,buffer);
+        else replyStatus(c,h,-12904);
     }
     delete p;
     if (buffer) IOFree(buffer, 4096);
@@ -2930,6 +2766,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         replyStatus(c, h, !s || !s->encoder ? -12903 : s->open ? -12901 :
                     vtenc::configure(s->options, hevcSession(s), h.type == cc("emul"), m, n));
         break;
+    case cc("esav"):
+        replyEncoderAvailable(c,h,s);
+        break;
     case cc("epfr"):
         replyStatus(c, h, ensureEncoder(s));
         break;
@@ -3004,7 +2843,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         if (!p) { replyStatus(c,h,-12904); break; }
         int v = -1;
         if (!strcmp(name, enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder"))
-            v = p->boolean(true);
+            v = p->boolean(!enc || (VtEncoder && s && s->encoder && encoderDevice() != ~0u));
         else if (enc && s && s->encoder)
             v = vtenc::get(*p,s->options,vtenc::lookup(name,hevcSession(s)),hevcSession(s));
         if (v >= 0) {

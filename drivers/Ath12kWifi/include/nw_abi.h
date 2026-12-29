@@ -73,6 +73,8 @@ struct nw_wifi_status {
   uint32_t scan_seq, listed5, named5, skipped5, skip5, listed157, named157;
   uint32_t last5_gen, last5_mhz, last5_stage, last5_match, last5_skip;
   int32_t last5_rc;
+  /* Bit i refers to channel_mhz[i] in the same worker snapshot. */
+  uint64_t channel_radar, channel_passive;
 };
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
@@ -83,13 +85,27 @@ struct nw_wifi_events {
   void (*rx_flush)(void);                          /* end of a bounded receive batch */
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
+  void (*scan_refreshed)(void); /* replaces scan_done for a successful scan with fresh rows */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
+#define NW_WIFI_SCAN_FREQUENCIES_MAX 64
+/* Count zero leaves channel selection to the supplicant. */
+int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
 enum { NW_MENU_CACHED = 1 }; /* Distinct from negative platform-specific errno values. */
 int nw_wifi_menu_scan(const uint8_t *ssid, size_t len);
+int nw_wifi_menu_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
+int nw_wifi_scan_pending(void); /* Radio request or its queued acknowledgement, never a menu cache hit. */
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
+/* Apple80211's two independent walks over the same, age-compacted UI snapshot. */
+void nw_wifi_bss_clear(void);
+void nw_wifi_bss_rewind(int include_beacon);
+int nw_wifi_bss_next(int beacon, struct nw_bss_info *out); /* one-based position, negative at end */
+/* A failed user copy may return only its own most recent reservation. */
+int nw_wifi_bss_reserve(int beacon, struct nw_bss_info *out, uint64_t *ticket, uint32_t *sequence);
+void nw_wifi_bss_retry(int beacon, uint64_t ticket);
+int nw_wifi_bss_current(struct nw_bss_info *out); /* 0 only for a matching association record */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
 int nw_wifi_disconnect_pending(void); /* Until worker teardown and publication, or a radio reset. */

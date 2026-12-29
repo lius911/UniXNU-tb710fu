@@ -4,17 +4,20 @@
 
 #include "nw_control.h"
 
+struct wpa_supplicant;
+int nw_supplicant_order_candidates(struct wpa_supplicant *supplicant);
 int nw_supplicant_request(void *context, const struct nw_control_view *event);
 void nw_supplicant_auth_failed(void *context, const char *reason);
 
 /*
  * Select the network the system already prefers, for the boot case where the
- * supplicant came up with no profile at all.  The SSID comes from the preferred
- * order in com.apple.airport.preferences.plist and the passphrase from the
+ * supplicant came up with no profile at all.  The SSID comes from the system
+ * preferred order and saved network policy, and the passphrase from the
  * system keychain; this driver never stores, caches or writes either of them.
  * Returns 0 when a profile was installed and selected.
  */
 int nw_supplicant_autoselect(void *context);
+#define NW_POLICY_PENDING (-2)
 
 /*
  * Test seams.  Both are NULL in the shipped daemon, so the system store is the
